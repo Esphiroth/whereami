@@ -11,6 +11,8 @@ export type Station = {
   isTerminal?: boolean;
   /** 분기역 (예: 성수, 군자). 현재는 표시만 하고 로직은 추후 */
   isBranch?: boolean;
+  /** 급행 정차역. 지금은 역 목록에 딱지로 표시만 한다 */
+  isExpress?: boolean;
 };
 
 export { Seoul_Line_1 } from './Seoul_Line_1';

@@ -3,7 +3,7 @@ import {
   StyleSheet, Text, View, TouchableOpacity,
   FlatList, TextInput, Vibration,
   BackHandler, Image, Animated, Modal, ScrollView, PanResponder, Dimensions, Platform,
-  Easing, AccessibilityInfo,
+  Easing, AccessibilityInfo, useWindowDimensions,
 } from 'react-native';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
@@ -13,6 +13,8 @@ import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import { stations, Station } from './busStations/index';
+import { STATION_ALIASES } from './busStations/stationAliases';
+import { transfersOf } from './busStations/stationTransfers';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFonts } from 'expo-font';
 
@@ -26,6 +28,10 @@ const ALARM_AUTO_STOP_MS = 60000;      // 1분간 반응 없으면 소리·진�
 // 버스 정류장 이름은 28자짜리도 있다(수일여중.대우건설기술연구원.경기도교육청미래과학교육원).
 // 그대로 두면 목적지 표시와 알람 거리가 통째로 밀려나므로, 넘치는 만큼만 흘려보낸다.
 // 지하철은 최장 9자(동대문역사문화공원)라 사실상 흐를 일이 없다.
+// 앱 이름·화면 제목은 안내가 아니라 장식에 가깝다. 글자 크기를 크게 쓰는 설정에서
+// 제목이 두 줄로 불어나면 정작 읽어야 할 역 목록이 화면에서 밀려난다.
+const TITLE_MAX_SCALE = 1.3;
+
 const FLOW_SPEED_PX = 20;    // 초당 이동 거리 — 따라 읽을 수는 있되 한눈에는 안 들어오는 속도
 const FLOW_HOLD_MS = 1500;   // 양 끝에서 멈추는 시간. 없으면 읽기 시작하기도 전에 지나간다
 // 화면 배경색. 흐려짐 효과가 이 색으로 덮어야 자연스럽다 (styles.container와 같아야 한다)
@@ -154,11 +160,62 @@ const LINE_COLORS: Record<string, string> = {
   '경의중앙선': '#77C4A3',
   '경춘선': '#178C72',
   'GTX-A': '#9A6292',
+  '인천 1호선': '#759CCE',
+  '인천 2호선': '#F5A251',
+  '인천국제공항철도': '#0090D2',
+  '우이신설선': '#B7C450',
+  '서해선': '#8FC31F',
+  '신림선': '#6789CA',
+  '김포 골드라인': '#AD8605',
+  '용인 에버라인': '#56AD2D',
+  '경강선': '#0054A6',
+  '의정부 경전철': '#F39C00',
   '1000(고양)': '#ee2737',
   '3102': '#ee2737',
   '7770': '#ee2737',
   '9401': '#F72F08',
 };
+
+/**
+ * 배지용 줄임말.
+ * 노선 이름은 식별자이자 화면에 그대로 찍히는 라벨이라, 정식 명칭을 그대로 쓰면
+ * 역 목록에서 알약이 역 이름을 밀어낸다. '노선 선택' 화면만 정식 명칭을 쓰고
+ * 배지에서는 여기 있는 줄임말로 바꿔 단다. 없으면 이름 그대로.
+ */
+const LINE_SHORT: Record<string, string> = {
+  '인천 1호선': '인천1호선',
+  '인천 2호선': '인천2호선',
+  '인천국제공항철도': '공항철도',
+  '김포 골드라인': '김포골드',
+  '용인 에버라인': '에버라인',
+  '의정부 경전철': '의정부',
+};
+const shortLine = (line: string) => LINE_SHORT[line] ?? line;
+
+/**
+ * 환승 딱지에 넣을 글자 — 숫자 노선은 숫자 한 자, 나머지는 두 자.
+ * 한 자로 통일하면 경의중앙/경춘, 신분당/신림, 인천1/인천2가 전부 겹친다.
+ * 색으로 구분된다고 믿을 수는 없다 — 색각이상이면 그 색이 그 색이다.
+ */
+const TRANSFER_MARK: Record<string, string> = {
+  'GTX-A': 'A',
+  '신분당선': '신분', '수인분당선': '수인', '경의중앙선': '경의', '경춘선': '경춘',
+  '경강선': '경강', '인천국제공항철도': '공항', '서해선': '서해',
+  '우이신설선': '우이', '신림선': '신림',
+  '인천 1호선': '인1', '인천 2호선': '인2',
+  '김포 골드라인': '김포', '용인 에버라인': '에버', '의정부 경전철': '의정',
+};
+const transferMark = (line: string) => {
+  const m = line.match(/^(\d)호선$/);
+  return m ? m[1] : (TRANSFER_MARK[line] ?? line.slice(0, 2));
+};
+
+/**
+ * 글자 폭 어림 — 한글/한자는 1em, 라틴/숫자는 0.55em으로 친다.
+ * 글자 수로만 재면 '1000(고양)'(9자)가 '수인분당선'(5자)보다 넓다고 나온다.
+ */
+const textEm = (t: string) =>
+  [...t].reduce((n, ch) => n + (ch.charCodeAt(0) < 128 ? 0.55 : 1), 0);
 
 /** [3번] 하차역 + 실제로 알람이 울릴 지점 */
 type AlarmTarget = {
@@ -580,7 +637,7 @@ TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async ({ data, error }: any) =>
  * 마지막 글자가 오른쪽 끝에 닿는 데까지만 가고, 복귀는 애니메이션 없이 한 프레임에 끝낸다 —
  * 거꾸로 흐르면 읽던 사람이 그걸 또 따라가게 된다.
  */
-function FlowingText({ text, style }: { text: string; style?: any }) {
+function FlowingText({ text, style, boxStyle, fadeColor = PAGE_BG }: { text: string; style?: any; boxStyle?: any; fadeColor?: string }) {
   const [boxW, setBoxW] = useState(0);
   const [textW, setTextW] = useState(0);
   const [reduce, setReduce] = useState(globalReduceMotion);
@@ -612,13 +669,13 @@ function FlowingText({ text, style }: { text: string; style?: any }) {
 
   if (reduce) {
     return (
-      <View style={styles.flowBox} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
+      <View style={[styles.flowBox, boxStyle]} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
         <Text numberOfLines={1} style={style}>{text}</Text>
       </View>
     );
   }
   return (
-    <View style={styles.flowBox} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
+    <View style={[styles.flowBox, boxStyle]} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
       {/* 폭을 넉넉히 줘야 줄바꿈 없이 글자 그대로의 너비를 잴 수 있다 */}
       <Animated.View style={{ flexDirection: 'row', width: 9999, transform: [{ translateX: tx }] }}>
         <Text style={style} onLayout={e => setTextW(e.nativeEvent.layout.width)}>{text}</Text>
@@ -627,7 +684,7 @@ function FlowingText({ text, style }: { text: string; style?: any }) {
       {over > 1 && (
         <View pointerEvents="none" style={styles.flowFade}>
           {FADE_STEPS.map((o, i) => (
-            <View key={i} style={{ flex: 1, backgroundColor: PAGE_BG, opacity: o }} />
+            <View key={i} style={{ flex: 1, backgroundColor: fadeColor, opacity: o }} />
           ))}
         </View>
       )}
@@ -635,10 +692,73 @@ function FlowingText({ text, style }: { text: string; style?: any }) {
   );
 }
 
+// ══════════════════════════════════════════════════════════════
+// [검색] 역 찾기 — 최대한 관대하게
+// ══════════════════════════════════════════════════════════════
+// "길은 이미 알고 있으니까" — 역을 찾는 데서 막히면 안 된다.
+//  · 띄어쓰기·가운뎃점·괄호·하이픈은 무시한다   ('법원검찰청'으로 교대가 나온다)
+//  · 부역명과 옛 이름으로도 찾는다              ('DDP' → 동대문역사문화공원, '신길온천' → 능길)
+//  · 초성만 쳐도 찾는다                        ('ㅅㄹㅅ' → 상록수)
+const CHOSEONG = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+
+/** 검색에 방해되는 기호를 걷어낸다 */
+function normalizeQuery(s: string) {
+  return s.replace(/[\s·.\-()]/g, '').toLowerCase();
+}
+
+/** 한글 음절을 초성으로 바꾼다. 한글이 아닌 글자는 그대로 둔다 */
+function toChoseong(s: string) {
+  let out = '';
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0xac00 && code <= 0xd7a3) out += CHOSEONG[Math.floor((code - 0xac00) / 588)];
+    else out += ch;
+  }
+  return out;
+}
+
+/** 검색어가 자음만으로 이루어졌는지 — 그럴 때만 초성 검색을 돈다 */
+const isChoseongOnly = (s: string) =>
+  s.length > 0 && [...s].every(c => CHOSEONG.includes(c));
+
+/** 이 역이 검색어에 걸리는지. 별칭 때문에 걸렸다면 그 별칭도 함께 돌려준다 */
+function matchStation(st: Station, raw: string): { hit: boolean; via?: string } {
+  const q = normalizeQuery(raw);
+  if (!q) return { hit: true };
+
+  const name = normalizeQuery(st.name);
+  if (name.includes(q)) return { hit: true };
+
+  const aliases = STATION_ALIASES[st.name] ?? [];
+  for (const a of aliases) {
+    if (normalizeQuery(a).includes(q)) return { hit: true, via: a };
+  }
+
+  if (isChoseongOnly(q)) {
+    if (toChoseong(name).includes(q)) return { hit: true };
+    for (const a of aliases) {
+      if (toChoseong(normalizeQuery(a)).includes(q)) return { hit: true, via: a };
+    }
+  }
+  return { hit: false };
+}
+
 const SCREEN_HEIGHT = Dimensions.get('window').height;
 
 function AppContent() {
   const insets = useSafeAreaInsets();
+  const { width: winW, fontScale } = useWindowDimensions();
+
+  /**
+   * 노선 버튼은 2열이 기본이지만, 이름이 한 줄에 안 들어가면 그 버튼만 한 줄을 통째로 쓴다.
+   * 글자 크기를 키운 설정에서는 자연히 전부 1열이 된다 — 2열 유지가 목적이 아니라
+   * 이름이 안 잘리는 게 목적이다.
+   */
+  const lineButtonWidth = useMemo(() => {
+    const half = (winW - 40) * 0.48 - 21; // 좌우 여백 20 + 버튼 padding 8 + 테두리 2.5
+    return (name: string) =>
+      (textEm(name) * 18 * fontScale <= half ? '48%' : '100%') as '48%' | '100%';
+  }, [winW, fontScale]);
   const [fontsLoaded] = useFonts({
     'Inter-Light': require('./assets/fonts/Inter-Light.ttf'),
     'Pretendard-Bold': require('./assets/fonts/Pretendard-Bold.ttf'),
@@ -648,6 +768,8 @@ function AppContent() {
   const [screen, setScreen] = useState<Screen>('home');
   const [selectedLine, setSelectedLine] = useState('');
   const [search, setSearch] = useState('');
+  // 급행 딱지는 켜둔 채로 시작한다. 급행을 안 타는 사람만 끄면 된다
+  const [showExpress, setShowExpress] = useState(true);
 
   const [commuteRoutine, setCommuteRoutine] = useState<Routine>({ destinations: [] });
   const [returnRoutine, setReturnRoutine] = useState<Routine>({ destinations: [] });
@@ -1019,8 +1141,15 @@ function AppContent() {
     await AsyncStorage.removeItem('alarmName');
   };
 
+  // 급행이 없는 노선에서는 끄기 버튼도 보일 이유가 없다
+  const lineHasExpress = stations.some(s => s.line === selectedLine && s.isExpress);
+
+  // 별칭으로 걸린 경우 목록에 그 이유를 같이 보여줘야 "왜 이게 떴지?"가 안 생긴다
   const filteredStations = stations
-    .filter(s => s.line === selectedLine && s.name.includes(search))
+    .filter(s => s.line === selectedLine)
+    .map(s => ({ st: s, via: matchStation(s, search) }))
+    .filter(x => x.via.hit)
+    .map(x => ({ ...x.st, matchedVia: x.via.via }))
     .sort((a, b) => sortOrder === 'name' ? a.name.localeCompare(b.name, 'ko') : a.order - b.order);
 
   const selectLine = (line: string) => { setSelectedLine(line); setSearch(''); setScreen('selectStation'); };
@@ -1508,7 +1637,14 @@ function AppContent() {
 
         {routine.destinations.length > 0 ? (
           <>
-            {lastDest && <Text style={styles.routineDestText}>{lastDest.station.name}</Text>}
+            {lastDest && (
+              <FlowingText
+                text={lastDest.station.name}
+                style={styles.routineDestText}
+                boxStyle={styles.flowBoxCard}
+                fadeColor="#fff"
+              />
+            )}
             {routine.destinations.length > 1 && transfers > 0 && (
               <Text style={styles.transferText}>⇄ 환승 {transfers}회</Text>
             )}
@@ -1583,7 +1719,7 @@ function AppContent() {
 
           <View style={styles.pickerHeader}>
             <View style={[styles.lineBadge, { backgroundColor: color }]}>
-              <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{st.line}</Text>
+              <Text numberOfLines={1} style={[styles.lineBadgeText, { color: '#fff' }]}>{shortLine(st.line)}</Text>
             </View>
             <Text style={styles.pickerStation}>{st.name} 하차</Text>
           </View>
@@ -1684,7 +1820,7 @@ function AppContent() {
           <TouchableOpacity onPress={() => setScreen('home')} style={styles.backBtn}>
             <Text style={styles.backText}>← 돌아가기</Text>
           </TouchableOpacity>
-          <Text style={styles.title}>설정</Text>
+          <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>설정</Text>
 
           {/* 알람음 */}
           <Text style={styles.sectionHeader}>알람음</Text>
@@ -1805,7 +1941,7 @@ function AppContent() {
           <TouchableOpacity onPress={cancelEdit} style={styles.backBtn}>
             <Text style={styles.backText}>← 저장하지 않고 나가기</Text>
           </TouchableOpacity>
-          <Text style={styles.title}>{editingType ? `${routineDisplayName(editingType)} 수정` : '루틴 수정'}</Text>
+          <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>{editingType ? `${routineDisplayName(editingType)} 수정` : '루틴 수정'}</Text>
           <Text style={styles.subtitle}>최대 5개까지 추가할 수 있어요</Text>
           {draftRoutine.destinations.length === 0 && <Text style={{ color: '#bbb', marginBottom: 16 }}>아직 목적지가 없어요</Text>}
 
@@ -1838,7 +1974,7 @@ function AppContent() {
                   <Text style={styles.routineDestIdx}>{idx + 1}</Text>
                 )}
                 <View style={[styles.lineBadge, { backgroundColor: lineColor(target.station.line) }]}>
-                  <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{target.station.line}</Text>
+                  <Text numberOfLines={1} style={[styles.lineBadgeText, { color: '#fff' }]}>{shortLine(target.station.line)}</Text>
                 </View>
                 <FlowingText text={target.station.name} style={styles.routineDestName} />
                 {isDest && <Text style={styles.destLabel}>목적지</Text>}
@@ -1928,7 +2064,7 @@ function AppContent() {
 
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 + insets.bottom }}>
           <View style={styles.headerRow}>
-            <Text style={styles.title}>여긴어디</Text>
+            <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>여긴어디</Text>
             <TouchableOpacity onPress={() => setScreen('settings')} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
               <Text style={styles.settingsIcon}>⚙️</Text>
             </TouchableOpacity>
@@ -1986,7 +2122,7 @@ function AppContent() {
                 return (
                   <View key={i} style={[styles.destRow, i === activeTargets.length - 1 && { borderBottomWidth: 0 }]}>
                     <View style={[styles.lineBadge, { backgroundColor: arrived ? '#ccc' : lineColor(t.station.line) }]}>
-                      <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{t.station.line}</Text>
+                      <Text numberOfLines={1} style={[styles.lineBadgeText, { color: '#fff' }]}>{shortLine(t.station.line)}</Text>
                     </View>
                     <Text style={[styles.destName, arrived && { color: '#bbb' }]}>{t.station.name}</Text>
                     {arrived
@@ -2092,19 +2228,19 @@ function AppContent() {
         <TouchableOpacity onPress={() => { if (editingType) setScreen('editRoutine'); else setScreen('home'); }} style={styles.backBtn}>
           <Text style={styles.backText}>← 돌아가기</Text>
         </TouchableOpacity>
-        <Text style={styles.title}>여긴어디</Text>
+        <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>여긴어디</Text>
         <Text style={styles.subtitle}>이용할 노선을 선택해 주세요</Text>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 32 + insets.bottom }}>
           <View style={styles.lineGrid}>
             <Text style={styles.sectionLabel}>지하철</Text>
             {LINES.filter(l => l.type === 'subway').map(line => (
-              <TouchableOpacity key={line.name} style={[styles.lineButton, { borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
+              <TouchableOpacity key={line.name} style={[styles.lineButton, { width: lineButtonWidth(line.name), borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
                 <Text style={[styles.lineButtonText, { color: lineColor(line.name) }]}>{line.name}</Text>
               </TouchableOpacity>
             ))}
             <Text style={styles.sectionLabel}>버스</Text>
             {LINES.filter(l => l.type === 'bus').map(line => (
-              <TouchableOpacity key={line.name} style={[styles.lineButton, { borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
+              <TouchableOpacity key={line.name} style={[styles.lineButton, { width: lineButtonWidth(line.name), borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
                 <Text style={[styles.lineButtonText, { color: lineColor(line.name) }]}>{line.name}</Text>
               </TouchableOpacity>
             ))}
@@ -2121,14 +2257,21 @@ function AppContent() {
         <TouchableOpacity onPress={() => setScreen('selectLine')} style={styles.backBtn}>
           <Text style={styles.backText}>← 노선 다시 선택</Text>
         </TouchableOpacity>
-        <Text style={styles.title}>여긴어디</Text>
+        <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>여긴어디</Text>
         <Text style={styles.subtitle}>{selectedLine} — 목적지를 선택해 주세요</Text>
         {!isBusLine(selectedLine) && (
-          <TouchableOpacity style={styles.sortToggle} onPress={() => setSortOrder(sortOrder === 'order' ? 'name' : 'order')}>
-            <Text style={styles.sortBtnText}>⇅ {sortOrder === 'order' ? '노선순' : '가나다순'}</Text>
-          </TouchableOpacity>
+          <View style={styles.listToolbar}>
+            {lineHasExpress && (
+              <TouchableOpacity style={styles.sortToggle} onPress={() => setShowExpress(v => !v)}>
+                <Text style={styles.sortBtnText}>급행 표시 {showExpress ? '끄기' : '켜기'}</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity style={styles.sortToggle} onPress={() => setSortOrder(sortOrder === 'order' ? 'name' : 'order')}>
+              <Text style={styles.sortBtnText}>⇅ {sortOrder === 'order' ? '노선순' : '가나다순'}</Text>
+            </TouchableOpacity>
+          </View>
         )}
-        <TextInput style={styles.searchBox} placeholder="이름 검색" value={search} onChangeText={setSearch} />
+        <TextInput style={styles.searchBox} placeholder="이름·초성으로 검색 (예: ㅅㄹㅅ)" value={search} onChangeText={setSearch} />
         <FlatList
           data={filteredStations}
           keyExtractor={(_, index) => index.toString()}
@@ -2137,9 +2280,30 @@ function AppContent() {
           renderItem={({ item }) => (
             <TouchableOpacity style={styles.stationRow} onPress={() => selectStation(item)}>
               <View style={[styles.lineBadge, { backgroundColor: lineColor(item.line) }]}>
-                <Text style={[styles.lineBadgeText, { color: '#ffffff' }]}>{item.line}</Text>
+                <Text numberOfLines={1} style={[styles.lineBadgeText, { color: '#ffffff' }]}>{shortLine(item.line)}</Text>
               </View>
-              <Text style={styles.stationName}>{item.name}</Text>
+              <Text numberOfLines={1} style={styles.stationName}>{item.name}</Text>
+              {!!item.matchedVia && <Text style={styles.stationAlias}>{item.matchedVia}</Text>}
+              {/* 환승 딱지 — 이 역에서 갈아탈 수 있는 노선 */}
+              {(() => {
+                const tr = transfersOf(item.line, item.name);
+                if (!tr.length) return null;
+                return (
+                  <View style={styles.transferMarks}>
+                    {tr.map(l => (
+                      <View key={l} style={[styles.transferMark, { backgroundColor: lineColor(l) }]}>
+                        <Text style={styles.transferMarkText}>{transferMark(l)}</Text>
+                      </View>
+                    ))}
+                  </View>
+                );
+              })()}
+              {/* 딱지는 이름 뒤 오른쪽 끝에. 앞에 두면 역 이름이 밀려서 정작 이름이 안 읽힌다 */}
+              {showExpress && item.isExpress && (
+                <View style={styles.expressBadge}>
+                  <Text style={styles.expressBadgeText}>급행</Text>
+                </View>
+              )}
             </TouchableOpacity>
           )}
         />
@@ -2154,14 +2318,14 @@ function AppContent() {
         <TouchableOpacity onPress={() => setScreen('home')} style={styles.backBtn}>
           <Text style={styles.backText}>← 홈으로</Text>
         </TouchableOpacity>
-        <Text style={styles.title}>오늘은 어디?</Text>
+        <Text maxFontSizeMultiplier={TITLE_MAX_SCALE} style={styles.title}>오늘은 어디?</Text>
         {newDest ? (
           <>
             <TouchableOpacity style={styles.destinationBox} activeOpacity={0.7} onPress={() => openAlarmPicker('single', 0)}>
               <Text style={styles.destinationLabel}>목적지</Text>
               <View style={styles.destinationRow}>
                 <View style={[styles.lineBadge, { backgroundColor: lineColor(newDest.station.line) }]}>
-                  <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{newDest.station.line}</Text>
+                  <Text numberOfLines={1} style={[styles.lineBadgeText, { color: '#fff' }]}>{shortLine(newDest.station.line)}</Text>
                 </View>
                 <Text style={styles.destinationName}>{newDest.station.name}</Text>
               </View>
@@ -2278,7 +2442,7 @@ const styles = StyleSheet.create({
   activeTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 8 },
   activeTagText: { fontSize: 10, fontWeight: '700' },
   moreBtnText: { fontSize: 28, lineHeight: 30, color: '#777', paddingHorizontal: 6 },
-  routineDestText: { fontSize: 15, fontWeight: '500', color: '#333', marginBottom: 2 },
+  routineDestText: { fontSize: 15, fontWeight: '500', color: '#333' },
   transferText: { fontSize: 12, color: '#aaa', marginBottom: 4 },
   routineEmpty: { fontSize: 13, color: '#bbb' },
   routineRunBtn: { borderRadius: 12, paddingVertical: 13, paddingHorizontal: 10, alignItems: 'center', marginTop: 12 },
@@ -2307,6 +2471,8 @@ const styles = StyleSheet.create({
   routineDestName: { fontSize: 15, color: '#333' },
   // 흐르는 이름이 들어갈 자리 — 목적지 표시와 알람 거리가 자리를 먼저 잡고 남은 폭을 쓴다
   flowBox: { flex: 1, minWidth: 0, overflow: 'hidden' },
+  // 카드는 세로 배치라 flex:1을 그대로 쓰면 박스가 위아래로 늘어난다
+  flowBoxCard: { flex: 0, alignSelf: 'stretch', marginBottom: 2 },
   flowFade: { position: 'absolute', right: 0, top: 0, bottom: 0, width: 13, flexDirection: 'row' },
   // 마지막 항목 = 목적지. 숫자 자리에 파란 점, 이름 오른쪽에 라벨.
   // 테두리 2px만큼 세로 여백을 줄여서 행 높이를 그대로 유지한다 (순서 변경 드래그가 행 높이로 계산한다)
@@ -2398,18 +2564,27 @@ const styles = StyleSheet.create({
   renameBtn: { flex: 1, paddingVertical: 12, paddingHorizontal: 8, borderRadius: 10, alignItems: 'center' },
 
   lineGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', marginTop: 8, rowGap: 12 },
-  lineButton: { width: '48%', paddingVertical: 20, paddingHorizontal: 8, borderRadius: 16, alignItems: 'center', borderWidth: 2.5 },
+  lineButton: { paddingVertical: 20, paddingHorizontal: 8, borderRadius: 16, alignItems: 'center', borderWidth: 2.5 },
   lineButtonText: { fontSize: 18, fontWeight: '800', textAlign: 'center' },
   sectionLabel: { width: '100%', fontSize: 13, fontWeight: '600', color: '#888', marginTop: 8, marginBottom: 4 },
   backBtn: { marginBottom: 12, marginTop: 8, alignSelf: 'flex-start' },
   backText: { fontSize: 13, color: '#888' },
   searchBox: { backgroundColor: '#fff', borderRadius: 12, padding: 14, fontSize: 15, marginBottom: 12 },
+  // 부역명·옛 이름으로 걸렸을 때 왜 떴는지 알려주는 꼬리표
+  stationAlias: { fontSize: 12, color: '#aaa' },
+  // 급행 정차역 딱지 — 노선 배지와 같은 모양으로 두어 한 줄로 읽히게 한다
+  transferMarks: { flexDirection: 'row', gap: 3 },
+  transferMark: { minWidth: 19, height: 19, borderRadius: 9.5, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' },
+  transferMarkText: { color: '#fff', fontSize: 10, fontWeight: '700' },
+  expressBadge: { backgroundColor: '#E24B4A', paddingHorizontal: 7, paddingVertical: 3, borderRadius: 8 },
+  expressBadgeText: { color: '#fff', fontSize: 11, fontWeight: '700' },
   list: { flex: 1 },
   stationRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, borderBottomWidth: 0.5, borderBottomColor: '#eee', gap: 10 },
   lineBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
   lineBadgeText: { fontSize: 11, fontWeight: '600' },
-  stationName: { fontSize: 15, color: '#333', flexShrink: 1 },
-  sortToggle: { alignSelf: 'flex-end', marginBottom: 8, padding: 6, borderRadius: 8, borderWidth: 0.5, borderColor: '#ccc' },
+  stationName: { fontSize: 15, color: '#333', flex: 1 },
+  listToolbar: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 6, rowGap: 6, marginBottom: 8 },
+  sortToggle: { padding: 6, borderRadius: 8, borderWidth: 0.5, borderColor: '#ccc' },
   sortBtnText: { fontSize: 12, color: '#888' },
 
   destinationBox: { width: '100%', backgroundColor: '#fff', borderRadius: 16, padding: 20, marginBottom: 12, marginTop: 12 },
