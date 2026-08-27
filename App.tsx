@@ -3,6 +3,7 @@ import {
   StyleSheet, Text, View, TouchableOpacity,
   FlatList, TextInput, Vibration,
   BackHandler, Image, Animated, Modal, ScrollView, PanResponder, Dimensions, Platform,
+  Easing, AccessibilityInfo,
 } from 'react-native';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
@@ -20,6 +21,24 @@ const ALERT_RADIUS = 300;              // 지하철 기본 반경
 const BUS_DEFAULT_RADIUS = 200;        // [3번] 버스 기본 반경(권장)
 const BUS_RADIUS_OPTIONS = [100, 200, 300];
 const ALARM_AUTO_STOP_MS = 60000;      // 1분간 반응 없으면 소리·진동 자동 종료
+
+// ── 긴 이름 흐르기 ──
+// 버스 정류장 이름은 28자짜리도 있다(수일여중.대우건설기술연구원.경기도교육청미래과학교육원).
+// 그대로 두면 목적지 표시와 알람 거리가 통째로 밀려나므로, 넘치는 만큼만 흘려보낸다.
+// 지하철은 최장 9자(동대문역사문화공원)라 사실상 흐를 일이 없다.
+const FLOW_SPEED_PX = 20;    // 초당 이동 거리 — 따라 읽을 수는 있되 한눈에는 안 들어오는 속도
+const FLOW_HOLD_MS = 1500;   // 양 끝에서 멈추는 시간. 없으면 읽기 시작하기도 전에 지나간다
+// 화면 배경색. 흐려짐 효과가 이 색으로 덮어야 자연스럽다 (styles.container와 같아야 한다)
+const PAGE_BG = '#F2F4F7';
+// RN에는 CSS의 mask-image가 없어서, 배경색 조각을 투명도만 달리해 겹쳐 흉내낸다
+const FADE_STEPS = [0.12, 0.3, 0.5, 0.7, 0.87, 1];
+
+// 손쉬운 사용의 '동작 줄이기'를 켠 기기에서는 흐르지 않고 말줄임으로 자른다
+let globalReduceMotion = false;
+AccessibilityInfo.isReduceMotionEnabled().then(v => { globalReduceMotion = !!v; }).catch(() => {});
+try {
+  AccessibilityInfo.addEventListener('reduceMotionChanged', (v: boolean) => { globalReduceMotion = !!v; });
+} catch (e) {}
 const ALARM_VIBRATION_PATTERN = [0, 500, 500, 500];
 
 // ══════════════════════════════════════════════════════════════
@@ -289,8 +308,6 @@ function isFixUsable(loc: any, needAccuracy: number): boolean {
 
 /** 백그라운드 태스크 → UI 다리. 앱이 살아 있으면 알람 화면을 띄운다 */
 let globalOnArrivalUI: ((trigger: Station, target: AlarmTarget) => void) | null = null;
-// 백그라운드 자동 종료로 소리가 멎었을 때도 알람 화면이 2단계로 넘어가야 한다
-let globalOnSilenced: (() => void) | null = null;
 
 const TEST_TARGET: AlarmTarget = { station: TEST_STATION, triggers: [TEST_STATION] };
 
@@ -551,13 +568,72 @@ TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async ({ data, error }: any) =>
           stopAlarmSound();
           Vibration.cancel();
           globalStopTimer = null;
-          try { globalOnSilenced?.(); } catch (e) {}
         }, ALARM_AUTO_STOP_MS);
         break;
       }
     }
   }
 });
+
+/**
+ * 넘칠 때만 한 방향으로 천천히 흐르는 한 줄 텍스트.
+ * 마지막 글자가 오른쪽 끝에 닿는 데까지만 가고, 복귀는 애니메이션 없이 한 프레임에 끝낸다 —
+ * 거꾸로 흐르면 읽던 사람이 그걸 또 따라가게 된다.
+ */
+function FlowingText({ text, style }: { text: string; style?: any }) {
+  const [boxW, setBoxW] = useState(0);
+  const [textW, setTextW] = useState(0);
+  const [reduce, setReduce] = useState(globalReduceMotion);
+  const tx = useRef(new Animated.Value(0)).current;
+  const over = Math.max(0, Math.round(textW - boxW));
+
+  useEffect(() => { setReduce(globalReduceMotion); }, []);
+
+  useEffect(() => {
+    tx.stopAnimation();
+    tx.setValue(0);
+    if (over <= 1 || reduce) return;
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.delay(FLOW_HOLD_MS),
+        Animated.timing(tx, {
+          toValue: -over,
+          duration: (over / FLOW_SPEED_PX) * 1000,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        }),
+        Animated.delay(FLOW_HOLD_MS),
+        Animated.timing(tx, { toValue: 0, duration: 0, useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => { loop.stop(); tx.setValue(0); };
+  }, [over, reduce]);
+
+  if (reduce) {
+    return (
+      <View style={styles.flowBox} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
+        <Text numberOfLines={1} style={style}>{text}</Text>
+      </View>
+    );
+  }
+  return (
+    <View style={styles.flowBox} onLayout={e => setBoxW(e.nativeEvent.layout.width)}>
+      {/* 폭을 넉넉히 줘야 줄바꿈 없이 글자 그대로의 너비를 잴 수 있다 */}
+      <Animated.View style={{ flexDirection: 'row', width: 9999, transform: [{ translateX: tx }] }}>
+        <Text style={style} onLayout={e => setTextW(e.nativeEvent.layout.width)}>{text}</Text>
+      </Animated.View>
+      {/* 글자가 딱 잘리면 지저분하다. 흐려지면 "더 있다"는 신호도 된다 */}
+      {over > 1 && (
+        <View pointerEvents="none" style={styles.flowFade}>
+          {FADE_STEPS.map((o, i) => (
+            <View key={i} style={{ flex: 1, backgroundColor: PAGE_BG, opacity: o }} />
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
 
 const SCREEN_HEIGHT = Dimensions.get('window').height;
 
@@ -586,13 +662,6 @@ function AppContent() {
   const [distances, setDistances] = useState<Record<string, number>>({});
 
   const [showAlarmModal, setShowAlarmModal] = useState(false);
-  /**
-   * 알람 화면 단계.
-   *  'ringing' — 소리가 울리는 중. '알람음 끄기' 하나만 보여준다.
-   *  'decide'  — 소리가 멎은 뒤. 그때서야 무엇을 할지 고르게 한다.
-   * 소리가 울리는 와중에 비슷한 두 버튼을 읽고 고르는 건 실제로 불가능했다.
-   */
-  const [alarmStage, setAlarmStage] = useState<'ringing' | 'decide'>('ringing');
   // ── 루틴 목적지 순서 변경 ────────────────────────────────
   // 라이브러리 없이 PanResponder + Animated로 직접 만든다.
   // 목적지는 최대 5개라 드래그 중 리렌더가 나도 부담이 없다.
@@ -1044,7 +1113,6 @@ function AppContent() {
   const startSound = async () => { await startAlarmSound(); };
 
   const silenceAlarm = async () => {
-    setAlarmStage('decide');
     Vibration.cancel();
     await stopAlarmSound();
     if (alarmAutoStopRef.current) { clearTimeout(alarmAutoStopRef.current); alarmAutoStopRef.current = null; }
@@ -1097,8 +1165,7 @@ function AppContent() {
             setIsTestAlarm(false);
             setCurrentArrivedStation(hit);
             setCurrentAlarmTarget(t);
-            setAlarmStage('ringing');
-            setAlarmDecision(null);
+                    setAlarmDecision(null);
             setShowAlarmModal(true);
             Vibration.vibrate(ALARM_VIBRATION_PATTERN, true);
             await startSound();
@@ -1153,8 +1220,13 @@ function AppContent() {
       setArrivedMap(prev => ({ ...prev, [key]: true }));
     }
     await closeAlarmScreen();
+    // 마지막 항목이 최종 목적지다. 거기서 내렸으면 앞선 경유지가 어떻게 됐든 루틴을 끝낸다.
+    // 지하 구간에서 GPS를 놓쳐 경유지 알람이 안 울리고 지나가면 그 경유지는 영영 '미도착'으로
+    // 남는데, 그것 때문에 목적지에 도착하고도 추적이 계속되던 문제가 있었다.
+    const last = globalTargets[globalTargets.length - 1];
+    const arrivedAtFinal = !!t && !!last && targetKey(last) === targetKey(t);
     const remaining = globalTargets.filter(x => !globalArrivedMap[targetKey(x)]);
-    if (remaining.length === 0) await stopAlarm();
+    if (arrivedAtFinal || remaining.length === 0) await stopAlarm();
   };
 
   const stopAlarm = async () => {
@@ -1185,15 +1257,11 @@ function AppContent() {
   const lineColor = (line: string) => LINE_COLORS[line] || '#888';
   const formatDistance = (m: number) => m >= 1000 ? (m / 1000).toFixed(1) + ' km' : m + ' m';
 
-  // 백그라운드에서 1분 자동 종료로 소리가 멎으면, 버튼을 안 눌렀어도 2단계로 넘긴다
-  globalOnSilenced = () => setAlarmStage('decide');
-
   // 백그라운드 태스크가 먼저 도착을 감지했을 때도 알람 화면이 뜨도록 연결해 둔다
   globalOnArrivalUI = (trigger: Station, target: AlarmTarget) => {
     setIsTestAlarm(false);
     setCurrentArrivedStation(trigger);
     setCurrentAlarmTarget(target);
-    setAlarmStage('ringing');
     setAlarmDecision(null);
     setShowAlarmModal(true);
   };
@@ -1350,8 +1418,9 @@ function AppContent() {
 
           <View>
             {/*
-              소리가 울리는 동안 고를 것은 하나뿐이다. 소리부터 멈추고 알람창이 내려간 뒤,
+              울리는 동안 고를 것은 하나뿐이다. 누르면 소리가 멎고 알람창이 내려간 뒤,
               무엇을 할지는 확인창에서 묻는다(renderAlarmDecision).
+              버튼에 설명을 붙였더니 오히려 과한 설명으로 읽혀서 뺐다.
               미리 보기(5초)는 단계를 나누지 않는다.
             */}
             {!test ? (
@@ -1360,12 +1429,7 @@ function AppContent() {
                 onPress={() => { openAlarmDecision(); }}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               >
-                <Text style={styles.alarmPrimaryText}>
-                  {alarmStage === 'ringing' ? '알람음 끄기' : '알람 정리하기'}
-                </Text>
-                <Text style={styles.alarmPrimarySub}>
-                  {alarmStage === 'ringing' ? '소리와 진동만 멈춰요' : '소리는 이미 멎었어요'}
-                </Text>
+                <Text style={styles.alarmPrimaryText}>알람 끄기</Text>
               </TouchableOpacity>
             ) : (
               <TouchableOpacity
@@ -1376,15 +1440,12 @@ function AppContent() {
                 <Text style={styles.alarmPrimaryText}>확인 — 미리 보기 끄기</Text>
               </TouchableOpacity>
             )}
-            {!test && (
-              <TouchableOpacity
-                style={styles.alarmStopAllBtn}
-                onPress={() => { stopAlarm(); }}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Text style={styles.alarmStopAllText}>전체 알람 종료</Text>
-              </TouchableOpacity>
-            )}
+            {/*
+              '전체 알람 종료'는 알람 화면에서 뺐다. 위치 추적을 끊고 남은 목적지를
+              전부 비우는 동작이라, 흔들리는 차 안에서 급하게 누르는 화면에 두면
+              경유지에서 오조작으로 남은 알람이 통째로 사라진다.
+              홈 화면에 '알람 전체 취소'가 그대로 있으니 기능이 없어진 건 아니다.
+            */}
           </View>
         </View>
       </Modal>
@@ -1760,27 +1821,42 @@ function AppContent() {
               if (dragFrom < dragTo && idx > dragFrom && idx <= dragTo) shift = -1;
               else if (dragFrom > dragTo && idx >= dragTo && idx < dragFrom) shift = 1;
             }
-            const body = (
+            // 마지막 항목이 최종 목적지다
+            const isDest = idx === draftRoutine.destinations.length - 1;
+
+            // 바깥 = 테두리만, 안쪽 = 내용만.
+            // 한 View에 테두리와 flex 배치를 같이 얹으면 기본 행의 borderBottomColor가
+            // 섞여 들어와 변마다 색이 달라지고, 그러면 iOS가 모서리 둥글리기를 포기한다.
+            const outer = isDest ? styles.destOuter : styles.plainOuter;
+            const inner = isDest ? [styles.rowInner, styles.rowInnerDest] : styles.rowInner;
+
+            const content = (
               <>
-                <Text style={styles.routineDestIdx}>{idx + 1}</Text>
+                {isDest ? (
+                  <View style={styles.destMarkBox}><View style={styles.destMark} /></View>
+                ) : (
+                  <Text style={styles.routineDestIdx}>{idx + 1}</Text>
+                )}
                 <View style={[styles.lineBadge, { backgroundColor: lineColor(target.station.line) }]}>
                   <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{target.station.line}</Text>
                 </View>
-                <Text style={styles.routineDestName}>{target.station.name}</Text>
+                <FlowingText text={target.station.name} style={styles.routineDestName} />
+                {isDest && <Text style={styles.destLabel}>목적지</Text>}
                 {reorderMode ? <Text style={styles.dragHandle}>≡</Text> : <MiniTrack target={target} />}
               </>
             );
 
             if (!reorderMode) {
               return (
-                <TouchableOpacity
-                  key={idx}
-                  style={styles.routineDestRow}
-                  activeOpacity={0.6}
-                  onPress={() => openAlarmPicker('routine', idx)}
-                >
-                  {body}
-                </TouchableOpacity>
+                <View key={idx} style={outer}>
+                  <TouchableOpacity
+                    style={inner}
+                    activeOpacity={0.6}
+                    onPress={() => openAlarmPicker('routine', idx)}
+                  >
+                    {content}
+                  </TouchableOpacity>
+                </View>
               );
             }
 
@@ -1789,14 +1865,14 @@ function AppContent() {
                 key={idx}
                 onLayout={e => { if (dragFrom < 0) dragMeta.rowH = e.nativeEvent.layout.height; }}
                 style={[
-                  styles.routineDestRow,
+                  outer,
                   dragging
-                    ? [styles.routineDestRowDragging, { transform: [{ translateY: dragY }] }]
+                    ? [styles.rowDragging, { transform: [{ translateY: dragY }] }]
                     : { transform: [{ translateY: shift * dragMeta.rowH }] },
                 ]}
                 {...destPanners[idx].panHandlers}
               >
-                {body}
+                <View style={inner}>{content}</View>
               </Animated.View>
             );
           })}
@@ -2208,9 +2284,36 @@ const styles = StyleSheet.create({
   routineRunBtn: { borderRadius: 12, paddingVertical: 13, paddingHorizontal: 10, alignItems: 'center', marginTop: 12 },
   routineRunBtnText: { fontSize: 14, fontWeight: '600', color: '#ffffff', textAlign: 'center' },
 
-  routineDestRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: '#eee', gap: 8 },
-  routineDestIdx: { fontSize: 13, color: '#aaa', minWidth: 16 },
-  routineDestName: { flex: 1, fontSize: 15, color: '#333' },
+  // ── 루틴 목적지 행 ──
+  // 바깥(테두리)과 안쪽(내용)을 나눈다. 한 View에 몰면 테두리 색이 변마다 섞인다.
+  // 두 행 모두 가로로 9px 들어간 자리에서 내용이 시작한다.
+  //  · 일반 행: 여백 9
+  //  · 목적지 행: 여백 7.5 + 테두리 1.5 = 9
+  // 이렇게 맞추면 음수 여백 없이도 세로줄이 정확히 맞는다.
+  // (음수 여백으로 상자를 바깥으로 빼는 방식은 좌우 테두리가 그려지지 않아 접었다)
+  plainOuter: { paddingHorizontal: 9, borderBottomWidth: 0.5, borderBottomColor: '#eee' },
+  destOuter: {
+    paddingHorizontal: 7.5,
+    // 변마다 두께를 따로 준다 — 축약형이 다른 스타일과 섞이면 변이 따로 그려진다
+    borderTopWidth: 1.5, borderBottomWidth: 1.5, borderLeftWidth: 1.5, borderRightWidth: 1.5,
+    borderColor: '#2196F3',
+    borderRadius: 10,
+  },
+  rowInner: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, gap: 8 },
+  // 위아래 테두리 1.5px씩 늘어난 만큼 여백을 줄여 행 높이를 24.5px로 맞춘다
+  // (순서 변경 드래그가 행 높이로 위치를 계산하므로 높이가 어긋나면 한 칸씩 밀린다)
+  rowInnerDest: { paddingVertical: 10.75 },
+  routineDestIdx: { fontSize: 13, color: '#aaa', minWidth: 16, textAlign: 'center' },
+  routineDestName: { fontSize: 15, color: '#333' },
+  // 흐르는 이름이 들어갈 자리 — 목적지 표시와 알람 거리가 자리를 먼저 잡고 남은 폭을 쓴다
+  flowBox: { flex: 1, minWidth: 0, overflow: 'hidden' },
+  flowFade: { position: 'absolute', right: 0, top: 0, bottom: 0, width: 13, flexDirection: 'row' },
+  // 마지막 항목 = 목적지. 숫자 자리에 파란 점, 이름 오른쪽에 라벨.
+  // 테두리 2px만큼 세로 여백을 줄여서 행 높이를 그대로 유지한다 (순서 변경 드래그가 행 높이로 계산한다)
+  destMarkBox: { minWidth: 16, alignItems: 'center' },
+  // 흰 속을 남기면 라디오 버튼처럼 읽힌다. 뜻은 옆의 '목적지' 라벨이 지고, 이건 조용한 점이면 된다
+  destMark: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#2196F3' },
+  destLabel: { fontSize: 11, fontWeight: '600', color: '#2196F3' },
 
   // ── 축소판 노선줄 ──
   miniTrack: { flexDirection: 'row', alignItems: 'center', position: 'relative', width: 54, height: 14, justifyContent: 'space-between' },
@@ -2231,7 +2334,7 @@ const styles = StyleSheet.create({
   reorderHint: { fontSize: 12.5, color: '#aaa', marginBottom: 8 },
   dragHandle: { fontSize: 20, color: '#bbb', paddingHorizontal: 4 },
   // 집어 든 행만 떠오른다 — 나머지는 평소 목록 그대로 둔다
-  routineDestRowDragging: {
+  rowDragging: {
     backgroundColor: '#fff', borderRadius: 12, borderBottomWidth: 0, zIndex: 10, elevation: 6,
     shadowColor: '#000', shadowOpacity: 0.16, shadowRadius: 10, shadowOffset: { width: 0, height: 4 },
   },
