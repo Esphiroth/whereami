@@ -1,0 +1,28 @@
+import { Station } from './index';
+
+export const Seoul_Line_8: Station[] = [
+  { name: '별내', line: '8호선', order: 1, latitude: 37.642517, longitude: 127.1273, isTerminal: true },
+  { name: '다산', line: '8호선', order: 2, latitude: 37.62437, longitude: 127.1498 },
+  { name: '동구릉', line: '8호선', order: 3, latitude: 37.610556, longitude: 127.135056 },
+  { name: '구리', line: '8호선', order: 4, latitude: 37.60256, longitude: 127.14073 },
+  { name: '장자호수공원', line: '8호선', order: 5, latitude: 37.587222, longitude: 127.13793 },
+  { name: '암사역사공원', line: '8호선', order: 6, latitude: 37.557167, longitude: 127.137556 },
+  { name: '암사', line: '8호선', order: 7, latitude: 37.550127, longitude: 127.127521 },
+  { name: '천호', line: '8호선', order: 8, latitude: 37.53792, longitude: 127.123179 },
+  { name: '강동구청', line: '8호선', order: 9, latitude: 37.530348, longitude: 127.120461 },
+  { name: '몽촌토성', line: '8호선', order: 10, latitude: 37.517692, longitude: 127.11274 },
+  { name: '잠실', line: '8호선', order: 11, latitude: 37.514649, longitude: 127.104267 },
+  { name: '석촌', line: '8호선', order: 12, latitude: 37.505396, longitude: 127.106995 },
+  { name: '송파', line: '8호선', order: 13, latitude: 37.49978, longitude: 127.11212 },
+  { name: '가락시장', line: '8호선', order: 14, latitude: 37.493004, longitude: 127.118279 },
+  { name: '문정', line: '8호선', order: 15, latitude: 37.485931, longitude: 127.122473 },
+  { name: '장지', line: '8호선', order: 16, latitude: 37.478609, longitude: 127.126229 },
+  { name: '복정', line: '8호선', order: 17, latitude: 37.471016, longitude: 127.126746 },
+  { name: '남위례', line: '8호선', order: 18, latitude: 37.462839, longitude: 127.139047 },
+  { name: '산성', line: '8호선', order: 19, latitude: 37.456886, longitude: 127.149927 },
+  { name: '남한산성입구', line: '8호선', order: 20, latitude: 37.451568, longitude: 127.159845 },
+  { name: '단대오거리', line: '8호선', order: 21, latitude: 37.445057, longitude: 127.156735 },
+  { name: '신흥', line: '8호선', order: 22, latitude: 37.440952, longitude: 127.14759 },
+  { name: '수진', line: '8호선', order: 23, latitude: 37.437575, longitude: 127.140936 },
+  { name: '모란', line: '8호선', order: 24, latitude: 37.433988, longitude: 127.129921, isTerminal: true },
+];

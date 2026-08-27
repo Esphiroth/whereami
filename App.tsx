@@ -1,0 +1,2328 @@
+import { useEffect, useState, useRef, useMemo } from 'react';
+import {
+  StyleSheet, Text, View, TouchableOpacity,
+  FlatList, TextInput, Vibration,
+  BackHandler, Image, Animated, Modal, ScrollView, PanResponder, Dimensions, Platform,
+} from 'react-native';
+import * as Location from 'expo-location';
+import * as TaskManager from 'expo-task-manager';
+import { Audio } from 'expo-av';
+import * as DocumentPicker from 'expo-document-picker';
+import * as Notifications from 'expo-notifications';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import Constants from 'expo-constants';
+import { stations, Station } from './busStations/index';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useFonts } from 'expo-font';
+
+const BACKGROUND_LOCATION_TASK = 'background-location-task';
+const ALERT_RADIUS = 300;              // 지하철 기본 반경
+const BUS_DEFAULT_RADIUS = 200;        // [3번] 버스 기본 반경(권장)
+const BUS_RADIUS_OPTIONS = [100, 200, 300];
+const ALARM_AUTO_STOP_MS = 60000;      // 1분간 반응 없으면 소리·진동 자동 종료
+const ALARM_VIBRATION_PATTERN = [0, 500, 500, 500];
+
+// ══════════════════════════════════════════════════════════════
+// [위치] 구독 옵션 — 포그라운드/백그라운드 공통
+// ══════════════════════════════════════════════════════════════
+// distanceInterval을 30으로 두면 30m를 실제로 이동하기 전까지 콜백이
+// 아예 호출되지 않는다. 보행 속도(1.3m/s)로는 23초에 한 번꼴이라
+// "10초를 걸었는데 좌표가 안 변한다"가 그대로 재현된다. 0 = 제한 없음.
+const LOCATION_BASE_OPTIONS = {
+  accuracy: Location.Accuracy.BestForNavigation,
+  distanceInterval: 0,
+  timeInterval: 1000,        // 안드로이드 전용. iOS는 자체 주기로 밀어준다
+} as const;
+
+// iOS 전용 옵션들은 LocationTaskOptions(백그라운드)에만 존재한다.
+// watchPositionAsync의 LocationOptions에는 넘길 수 없어서 여기서만 쓴다.
+const LOCATION_TASK_IOS_OPTIONS = {
+  activityType: Location.ActivityType.OtherNavigation,
+  pausesUpdatesAutomatically: false,   // 앉아 있으면 iOS가 업데이트를 멈춘다
+  showsBackgroundLocationIndicator: true,
+  deferredUpdatesInterval: 0,
+  deferredUpdatesDistance: 0,
+} as const;
+
+// ── 좌표 필터 임계값 ──
+// iOS는 지하에서 오래된 fix를 최신인 것처럼 되돌려주는 경향이 있다.
+const MAX_FIX_AGE_MS = 10000;          // 10초 넘은 좌표는 판정에 쓰지 않는다
+const MAX_FIX_ACCURACY_M = 100;        // 오차 상한
+const MIN_FIX_ACCURACY_M = 30;         // 하한 — 너무 빡빡하면 아예 안 울린다
+const FIX_RELAX_AFTER_MS = 25000;      // 연속 거부가 길어지면 오차 조건만 완화
+
+// ══════════════════════════════════════════════════════════════
+// 알람음 — 번들 내장 5종
+// ══════════════════════════════════════════════════════════════
+// 주의: 안드로이드 알림 채널의 소리는 채널을 만든 뒤에 바꿀 수 없다.
+// 그래서 알람음 1개당 채널 1개를 미리 만들어 두고, 알람을 쏠 때
+// 해당 채널을 골라서 쏘는 구조로 간다.
+// 채널 설정을 나중에 바꾸고 싶으면 -v1 → -v2 로 id를 올려야 한다.
+type AlarmSound = { key: string; label: string; desc: string; file: string; channelId: string };
+
+const ALARM_SOUNDS: AlarmSound[] = [
+  { key: 'beep_soft',      label: '소프트',        desc: '2음 차임',            file: 'beep_soft.wav',      channelId: 'arrival-beep-soft-v1' },
+  { key: 'beep_soft_mid',  label: '소프트 · 중간',  desc: '같은 차임, 4도 위 (기본)', file: 'beep_soft_mid.wav',  channelId: 'arrival-beep-soft-mid-v1' },
+  { key: 'beep_soft_high', label: '소프트 · 높은음', desc: '같은 차임, 5도 위', file: 'beep_soft_high.wav', channelId: 'arrival-beep-soft-high-v1' },
+  { key: 'beep_classic',   label: '클래식',        desc: '단음 4연타',      file: 'beep_classic.wav',   channelId: 'arrival-beep-classic-v1' },
+  { key: 'beep_urgent',    label: '긴급',          desc: '3음 상승',        file: 'beep_urgent.wav',    channelId: 'arrival-beep-urgent-v1' },
+];
+
+// 지하철 소음이 저음 위주라 한 음 높은 쪽이 더 잘 들린다는 판단으로 '중간'을 기본값으로 둔다.
+// 이미 쓰던 사람은 AsyncStorage에 저장된 값이 우선이라 설정에서 직접 바꿔야 한다.
+const DEFAULT_SOUND_KEY = 'beep_soft_mid';
+
+// 앱 내 직접 재생용 — require는 정적 경로만 받으므로 하드코딩해야 한다.
+// 파일은 /assets 폴더에 wav로 넣어주세요.
+const ALARM_ASSETS: Record<string, any> = {
+  beep_soft: require('./assets/beep_soft.wav'),
+  beep_soft_mid: require('./assets/beep_soft_mid.wav'),
+  beep_soft_high: require('./assets/beep_soft_high.wav'),
+  beep_classic: require('./assets/beep_classic.wav'),
+  beep_urgent: require('./assets/beep_urgent.wav'),
+};
+
+const soundByKey = (key: string) =>
+  ALARM_SOUNDS.find(s => s.key === key) ?? ALARM_SOUNDS[0];
+
+// 사용자 지정 파일(DocumentPicker)은 res/raw에 넣을 수 없어 알림음으로 쓸 수 없다.
+// 이 경우 소리 없는 MAX 채널로 팝업만 띄우고, 소리는 앱 내 재생이 담당한다.
+const CHANNEL_SILENT = 'arrival-silent-v1';
+// heads-up이 접힌 뒤에도 남아 있는 ongoing 알림 전용 채널 (소리·진동 없음)
+const CHANNEL_ONGOING = 'arrival-ongoing-v1';
+
+const NOTIF_ID_ALERT = 'whereami-arrival-alert';
+const NOTIF_ID_ONGOING = 'whereami-arrival-ongoing';
+
+// [1번] app.json의 version을 그대로 읽어옴
+const APP_VERSION: string = (Constants.expoConfig as any)?.version ?? '0.9.0';
+
+const LINES = [
+  { type: 'subway', name: '1호선' },
+  { type: 'subway', name: '2호선' },
+  { type: 'subway', name: '3호선' },
+  { type: 'subway', name: '4호선' },
+  { type: 'subway', name: '5호선' },
+  { type: 'subway', name: '6호선' },
+  { type: 'subway', name: '7호선' },
+  { type: 'subway', name: '8호선' },
+  { type: 'subway', name: '9호선' },
+  { type: 'subway', name: '신분당선' },
+  { type: 'subway', name: '수인분당선' },
+  { type: 'subway', name: '경의중앙선' },
+  { type: 'subway', name: '경춘선' },
+  { type: 'subway', name: 'GTX-A' },
+  { type: 'bus', name: '1000(고양)' },
+  { type: 'bus', name: '3102' },
+  { type: 'bus', name: '7770' },
+  { type: 'bus', name: '9401' },
+];
+const BUS_LINES = LINES.filter(l => l.type === 'bus').map(l => l.name);
+const isBusLine = (line: string) => BUS_LINES.includes(line);
+
+const LINE_COLORS: Record<string, string> = {
+  '1호선': '#0052A4',
+  '2호선': '#3C9B3F',
+  '3호선': '#EF7C1C',
+  '4호선': '#00A5DE',
+  '5호선': '#8B50A4',
+  '6호선': '#CD7c2f',
+  '7호선': '#747F00',
+  '8호선': '#E6186c',
+  '9호선': '#BDB092',
+  '신분당선': '#d20f46',
+  '수인분당선': '#FABE00',
+  '경의중앙선': '#77C4A3',
+  '경춘선': '#178C72',
+  'GTX-A': '#9A6292',
+  '1000(고양)': '#ee2737',
+  '3102': '#ee2737',
+  '7770': '#ee2737',
+  '9401': '#F72F08',
+};
+
+/** [3번] 하차역 + 실제로 알람이 울릴 지점 */
+type AlarmTarget = {
+  station: Station;    // 하차역
+  triggers: Station[]; // 지하철: 알람 울릴 역들 / 버스: 하차역 1개만
+  radius?: number;     // 버스 전용 — 사용자가 고른 반경
+};
+
+type Routine = { destinations: AlarmTarget[]; name?: string };
+type RoutineType = 'commute' | 'return';
+type ActiveRoutineType = RoutineType | 'single' | null;
+type Screen = 'home' | 'editRoutine' | 'selectLine' | 'selectStation' | 'newDestination' | 'settings';
+
+let globalTargets: AlarmTarget[] = [];
+let globalAlarmUri: string | null = null;          // 사용자 지정 파일 (있으면 우선)
+let globalAlarmSoundKey: string = DEFAULT_SOUND_KEY; // 내장 알람음 key
+// 목적지 단위 — 사용자가 '이번 역 알람 끄기'로 끝냈거나 알람역을 전부 소진한 목적지
+let globalArrivedMap: Record<string, boolean> = {};
+// 알람역 단위 — 이미 울린 알람역. 반경 안에 머무는 동안 재발동하지 않게 하고,
+// '지금 알람 끄기'로 넘어간 뒤 다음 알람역이 살아 있게 하는 근거가 된다.
+let globalFiredMap: Record<string, boolean> = {};
+let globalSound: Audio.Sound | null = null;
+let globalStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+// shouldShowAlert는 SDK 52부터 deprecated. iOS 14+ 기준으로
+// 배너(상단 팝업)와 목록(알림센터/잠금화면)이 분리되어 둘 다 켜야 한다.
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: false, // 포그라운드에서는 앱 내 재생이 담당 (이중 재생 방지)
+    shouldSetBadge: false,
+  }),
+});
+
+// 알림 액션 — 안드로이드/iOS 공통.
+// opensAppToForeground: true 로 둔 이유: 앱이 죽어 있을 때 버튼만 눌러
+// 소리를 끄는 경로는 플랫폼별로 신뢰도가 낮다. 알람 중지는 '초기 상태 복귀'까지
+// 확실히 처리돼야 하므로 앱을 띄우고 정리한다.
+Notifications.setNotificationCategoryAsync('alarm', [
+  { identifier: 'dismiss', buttonTitle: '알람 중지', options: { isDestructive: true, opensAppToForeground: true } },
+]);
+
+function getDistance(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const rad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = rad(lat2 - lat1);
+  const dLon = rad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return Math.round(6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+/** 노선별로 order 정렬해둔 맵 — 인접역 계산용 */
+const LINE_MAP: Record<string, Station[]> = (() => {
+  const m: Record<string, Station[]> = {};
+  for (const s of stations) {
+    if (!m[s.line]) m[s.line] = [];
+    m[s.line].push(s);
+  }
+  for (const k of Object.keys(m)) m[k].sort((a, b) => a.order - b.order);
+  return m;
+})();
+
+/** [3번] 하차역의 앞/뒤 역. 없으면 null = 종점 */
+function getAdjacent(station: Station): { prev: Station | null; next: Station | null } {
+  const list = LINE_MAP[station.line] || [];
+  const idx = list.findIndex(s => s.name === station.name && s.order === station.order);
+  if (idx < 0) return { prev: null, next: null };
+  return {
+    prev: idx > 0 ? list[idx - 1] : null,
+    next: idx < list.length - 1 ? list[idx + 1] : null,
+  };
+}
+
+const sameStation = (a: Station, b: Station) =>
+  a.name === b.name && a.line === b.line && a.order === b.order;
+
+/**
+ * 설정 > '도착 알람 미리 보기'가 항상 보여줄 역 — 2호선 잠실 고정.
+ * 데이터에서 찾아 쓰기 때문에 이전역(잠실나루)·다음역(잠실새내)까지 실제와 똑같이 나온다.
+ * 못 찾으면(역명 표기가 바뀌면) 아래 예비값으로 떨어져서 미리 보기가 깨지지는 않는다.
+ *
+ * TODO(정식 출시 후): 퇴근 루틴의 첫 목적지로 교체.
+ *   const t = returnRoutine.destinations[0];
+ *   setCurrentArrivedStation(t ? t.triggers[0] : TEST_STATION);
+ *   setCurrentAlarmTarget(t ?? TEST_TARGET);
+ */
+const TEST_STATION: Station =
+  stations.find(s => s.line === '2호선' && s.name === '잠실') ??
+  { name: '잠실', line: '2호선', order: 16, latitude: 37.5132984, longitude: 127.1000840 };
+
+/** 역간판 왼쪽 원에 넣을 글자 — 숫자 노선은 숫자, 이름 노선은 첫 글자 */
+function lineBadgeText(line: string): string {
+  const m = line.match(/^(\d+)호선$/);
+  if (m) return m[1];
+  if (line.startsWith('GTX')) return line.replace('GTX-', '');
+  return line.replace(/선$/, '').charAt(0);
+}
+
+// ── 좌표 필터 상태 ──
+let globalLastFixTs = 0;        // 직전에 채택한 fix의 timestamp (중복 감지)
+let globalFirstRejectAt = 0;    // 연속 거부가 시작된 시각
+
+function resetFixFilter() {
+  globalLastFixTs = 0;
+  globalFirstRejectAt = 0;
+}
+
+/** 이 알람 세트에서 요구할 좌표 오차 상한 — 반경이 좁을수록 빡빡하게 */
+function accuracyBudget(targets: AlarmTarget[]): number {
+  let need = MAX_FIX_ACCURACY_M;
+  for (const t of targets) {
+    for (const trigger of t.triggers) {
+      need = Math.min(need, Math.round(radiusFor(t, trigger) / 2));
+    }
+  }
+  return Math.max(need, MIN_FIX_ACCURACY_M);
+}
+
+/**
+ * 도착 '판정'에 쓸 수 있는 좌표인지. 거리 표시(UI)에는 적용하지 않는다.
+ * - 오래된 fix: 지하철 30km/h면 10초에 83m. 이 조건은 절대 완화하지 않는다.
+ * - 오차 큰 fix: 연속 거부가 25초 넘게 이어지면(=지하 등) 이 조건만 푼다.
+ *   안 그러면 "필터 때문에 알람이 아예 안 울리는" 더 나쁜 실패가 된다.
+ */
+function isFixUsable(loc: any, needAccuracy: number): boolean {
+  const ts: number = loc?.timestamp ?? 0;
+  const acc: number = loc?.coords?.accuracy ?? 9999;
+  const now = Date.now();
+
+  if (ts && ts === globalLastFixTs) return false;                 // 같은 좌표 재전달
+  if (ts && now - ts > MAX_FIX_AGE_MS) {                          // 오래됨
+    if (!globalFirstRejectAt) globalFirstRejectAt = now;
+    return false;
+  }
+  const relaxed = globalFirstRejectAt > 0 && now - globalFirstRejectAt > FIX_RELAX_AFTER_MS;
+  if (!relaxed && acc > needAccuracy) {                           // 오차 큼
+    if (!globalFirstRejectAt) globalFirstRejectAt = now;
+    return false;
+  }
+  globalLastFixTs = ts;
+  globalFirstRejectAt = 0;
+  return true;
+}
+
+/** 백그라운드 태스크 → UI 다리. 앱이 살아 있으면 알람 화면을 띄운다 */
+let globalOnArrivalUI: ((trigger: Station, target: AlarmTarget) => void) | null = null;
+// 백그라운드 자동 종료로 소리가 멎었을 때도 알람 화면이 2단계로 넘어가야 한다
+let globalOnSilenced: (() => void) | null = null;
+
+const TEST_TARGET: AlarmTarget = { station: TEST_STATION, triggers: [TEST_STATION] };
+
+const trigKey = (t: AlarmTarget, st: Station) =>
+  `${t.station.line}|${t.station.name}|${t.station.order}#${st.name}|${st.order}`;
+
+/** 이 목적지에 아직 울리지 않은 알람역이 남아 있나 */
+const hasPendingTrigger = (t: AlarmTarget) =>
+  t.triggers.some(st => !globalFiredMap[trigKey(t, st)]);
+
+/**
+ * 방금 울린 역 다음으로 울릴 알람역. 없으면 null.
+ * 진행 방향은 '울린 역과 하차역의 order 관계'로 추정한다 —
+ * 앞역에서 울렸으면 order가 커지는 쪽, 뒷역에서 울렸으면 작아지는 쪽이 진행 방향이다.
+ */
+function nextTriggerAfter(t: AlarmTarget, fired: Station): Station | null {
+  const pending = t.triggers.filter(st => !globalFiredMap[trigKey(t, st)]);
+  if (pending.length === 0) return null;
+  const forward = fired.order <= t.station.order;
+  const ahead = pending.filter(st => (forward ? st.order > fired.order : st.order < fired.order));
+  const pool = ahead.length ? ahead : pending;
+  return pool.reduce((a, b) => (forward ? (a.order <= b.order ? a : b) : (a.order >= b.order ? a : b)));
+}
+
+const targetKey = (t: AlarmTarget) => `${t.station.line}|${t.station.name}|${t.station.order}`;
+
+/** 이 타겟이 발동할 반경 */
+function radiusFor(t: AlarmTarget, trigger: Station) {
+  if (isBusLine(t.station.line)) {
+    return t.radius ?? Math.max(BUS_DEFAULT_RADIUS, t.station.minRadius ?? 0);
+  }
+  return trigger.minRadius ?? ALERT_RADIUS;
+}
+
+/** [3번] 버스에서 고를 수 있는 반경 — minRadius가 하한 */
+function busRadiusOptions(st: Station) {
+  const min = st.minRadius ?? 0;
+  return BUS_RADIUS_OPTIONS.filter(r => r >= min);
+}
+
+function countTransfers(targets: AlarmTarget[]) {
+  let count = 0;
+  for (let i = 1; i < targets.length; i++) {
+    if (targets[i].station.line !== targets[i - 1].station.line) count++;
+  }
+  return count;
+}
+
+/** 예전 저장 형식(Station[])을 새 형식으로 변환 */
+function normalizeRoutine(parsed: any): Routine {
+  const raw = parsed?.destinations ?? [];
+  const destinations: AlarmTarget[] = raw.map((d: any) =>
+    d && d.station
+      ? { station: d.station, triggers: d.triggers?.length ? d.triggers : [d.station], radius: d.radius }
+      : { station: d, triggers: [d] }
+  );
+  return { destinations, name: parsed?.name };
+}
+
+// ══════════════════════════════════════════════════════════════
+// [알람 출력] 알림 채널 — 앱 시작 시 한 번 전부 생성
+// ══════════════════════════════════════════════════════════════
+async function ensureAlarmChannels() {
+  if (Platform.OS !== 'android') return;
+
+  // 알람 스트림으로 지정 → 무음/진동 모드에서도 알림음이 울리고,
+  // 미디어 볼륨이 아니라 알람 볼륨을 따른다.
+  const audioAttributes = {
+    usage: Notifications.AndroidAudioUsage.ALARM,
+    contentType: Notifications.AndroidAudioContentType.SONIFICATION,
+    flags: { enforceAudibility: true, requestHardwareAudioVideoSynchronization: false },
+  };
+
+  const base = {
+    importance: Notifications.AndroidImportance.MAX, // heads-up 팝업 조건
+    vibrationPattern: ALARM_VIBRATION_PATTERN,
+    enableVibrate: true,
+    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+    bypassDnd: true, // 방해금지 권한이 없으면 시스템이 조용히 무시함
+    showBadge: false,
+    audioAttributes,
+  };
+
+  try {
+    for (const s of ALARM_SOUNDS) {
+      await Notifications.setNotificationChannelAsync(s.channelId, {
+        name: `도착 알람 — ${s.label}`,
+        description: '목적지 도착을 알리는 알람입니다.',
+        sound: s.file,
+        ...base,
+      });
+    }
+    // [소리 일원화] 실제로 쓰는 채널은 이것 하나다 — 팝업·진동만 담당하고
+    // 소리는 앱이 직접 재생한다. 위의 알람음별 채널들은 되돌릴 때를 위해 남겨둔다.
+    await Notifications.setNotificationChannelAsync(CHANNEL_SILENT, {
+      name: '도착 알람',
+      description: '목적지 도착을 알리는 알람입니다. 알람음은 앱이 직접 재생합니다.',
+      sound: null,
+      ...base,
+    });
+    // ongoing 알림 — 다시 팝업/소리가 나면 안 되므로 DEFAULT + 무음
+    await Notifications.setNotificationChannelAsync(CHANNEL_ONGOING, {
+      name: '알람 진행 중',
+      description: '알람이 울리는 동안 남아 있는 알림입니다.',
+      importance: Notifications.AndroidImportance.DEFAULT,
+      sound: null,
+      enableVibrate: false,
+      showBadge: false,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+    });
+  } catch (e) {}
+}
+
+/**
+ * [소리 일원화] 도착 알람 소리는 '앱 내 재생' 한 곳에서만 낸다. 알림은 항상 무음.
+ *
+ * 왜: 백그라운드에서 알람이 뜨면 알림음과 앱 재생이 동시에 나와 소리가 두 겹으로
+ * 들렸다. 포그라운드는 원래부터 앱 재생만 했으므로(setNotificationHandler의
+ * shouldPlaySound: false), 알림 쪽을 끄면 포그라운드/백그라운드가 같은 소리를 낸다.
+ *
+ * 앱 재생을 남긴 이유:
+ *   · 루프가 된다. 알림음은 한 번 울리고 끝이라 놓치면 그대로 실패다.
+ *   · 1분 자동 종료(ALARM_AUTO_STOP_MS)가 그대로 걸린다.
+ *   · 커스텀 mp3 경로가 이미 이 방식으로 돌고 있어 검증된 경로다.
+ *
+ * 대가: 안드로이드에서 알림 채널의 USAGE_ALARM(무음/진동 모드에서도 알람 볼륨으로
+ * 울리는 특성)을 못 쓰게 된다. 앱 재생은 미디어 볼륨을 따른다. 다만 포그라운드는
+ * 원래부터 그랬고, 진동은 계속 반복되며 알람 화면도 뜬다.
+ * 안드로이드 실기기가 생기면 이 지점을 다시 확인할 것.
+ * 되돌리려면 이 함수가 soundByKey(...).channelId 를 반환하게 하고
+ * presentArrivalNotification의 sound를 되살린 뒤, 앱 재생을 안드로이드에서 빼면 된다.
+ */
+function currentAlarmChannelId() {
+  return CHANNEL_SILENT;
+}
+
+// ══════════════════════════════════════════════════════════════
+// [알람 출력] 앱 내 직접 재생 — 볼륨 확보 경로
+// ══════════════════════════════════════════════════════════════
+async function stopAlarmSound() {
+  if (globalSound) {
+    const s = globalSound;
+    globalSound = null;
+    try { await s.stopAsync(); } catch (e) {}
+    try { await s.unloadAsync(); } catch (e) {}
+  }
+}
+
+async function startAlarmSound(loop = true) {
+  try {
+    await stopAlarmSound();
+    const source = globalAlarmUri
+      ? { uri: globalAlarmUri }
+      : (ALARM_ASSETS[globalAlarmSoundKey] ?? ALARM_ASSETS[DEFAULT_SOUND_KEY]);
+    // 볼륨 1.0 고정 — 볼륨 조절 UI를 두지 않는다는 결정에 맞춤.
+    // 오디오 파일 자체가 -7 LUFS로 정규화되어 있으므로 추가 가공 없음.
+    const { sound } = await Audio.Sound.createAsync(source, {
+      shouldPlay: true,
+      volume: 1.0,
+      isLooping: loop,
+    });
+    globalSound = sound;
+  } catch (e) {}
+}
+
+// ══════════════════════════════════════════════════════════════
+// [알람 출력] 확장 알림 — heads-up + ongoing 2단 구성
+// ══════════════════════════════════════════════════════════════
+async function presentArrivalNotification(stationName: string, line: string, sub: string) {
+  const color = LINE_COLORS[line] || '#2196F3';
+
+  // 1) 표시용 heads-up — 역 이름을 제목에 두어 가장 큰 글자로 나오게 한다.
+  //    알림 텍스트는 시스템 폰트 배율을 그대로 따르므로 확대 설정에서 자동으로 커진다.
+  try {
+    await Notifications.scheduleNotificationAsync({
+      identifier: NOTIF_ID_ALERT,
+      content: {
+        title: `${stationName} 도착`,
+        subtitle: line,            // iOS 전용 2번째 줄
+        body: sub,
+        color,                     // 안드로이드 강조색 = 노선색
+        categoryIdentifier: 'alarm',
+        interruptionLevel: 'timeSensitive', // iOS 집중 모드 관통
+        priority: Notifications.AndroidNotificationPriority.MAX,
+        sound: false,              // [소리 일원화] 소리는 앱 내 재생이 담당한다
+        vibrate: ALARM_VIBRATION_PATTERN,
+        autoDismiss: false,
+        data: { kind: 'arrival', station: stationName },
+      } as any,
+      trigger: Platform.OS === 'android' ? { channelId: currentAlarmChannelId() } : null,
+    });
+  } catch (e) {}
+
+  // 2) ongoing 알림 — heads-up이 접힌 뒤에도 남아 있어야 한다.
+  //    안드로이드 전용: iOS 알림은 사용자가 지우기 전까지 알림센터에 남으므로 1)이 그 역할을 한다.
+  if (Platform.OS === 'android') {
+    try {
+      await Notifications.scheduleNotificationAsync({
+        identifier: NOTIF_ID_ONGOING,
+        content: {
+          title: `${stationName} — 알람이 울리고 있어요`,
+          body: '알람 중지를 누르면 꺼져요',
+          color,
+          categoryIdentifier: 'alarm',
+          sticky: true,       // ongoing
+          autoDismiss: false,
+          data: { kind: 'arrival-ongoing', station: stationName },
+        } as any,
+        trigger: { channelId: CHANNEL_ONGOING },
+      });
+    } catch (e) {}
+  }
+}
+
+async function dismissArrivalNotifications() {
+  try { await Notifications.dismissNotificationAsync(NOTIF_ID_ALERT); } catch (e) {}
+  try { await Notifications.dismissNotificationAsync(NOTIF_ID_ONGOING); } catch (e) {}
+}
+
+TaskManager.defineTask(BACKGROUND_LOCATION_TASK, async ({ data, error }: any) => {
+  if (error || !data) return;
+  const { locations } = data;
+  if (!locations || locations.length === 0) return;
+  const loc = locations[locations.length - 1];   // 배치로 올 수 있어 가장 최근 것
+  if (!isFixUsable(loc, accuracyBudget(globalTargets))) return;
+  const { latitude, longitude } = loc.coords;
+  for (const t of globalTargets) {
+    const key = targetKey(t);
+    if (globalArrivedMap[key]) continue;
+    for (const trigger of t.triggers) {
+      if (globalFiredMap[trigKey(t, trigger)]) continue;
+      const dist = getDistance(latitude, longitude, trigger.latitude, trigger.longitude);
+      if (dist <= radiusFor(t, trigger)) {
+        globalFiredMap[trigKey(t, trigger)] = true;
+        // 알람역을 전부 소진했을 때만 이 목적지를 끝난 것으로 본다
+        if (!hasPendingTrigger(t)) globalArrivedMap[key] = true;
+        Vibration.vibrate([0, 500, 500, 500, 500], true);
+        // 앱이 살아 있으면 알람 화면까지 띄운다 (iOS 포그라운드 watch가
+        // 자동 일시정지에 걸려도 여기서 UI가 뜨도록 하는 안전망)
+        try { globalOnArrivalUI?.(trigger, t); } catch (e) {}
+
+        await presentArrivalNotification(
+          t.station.name,
+          t.station.line,
+          trigger.name === t.station.name
+            ? '목적지에 도착했어요'
+            : `${trigger.name} — 다음이 ${t.station.name}이에요`
+        );
+
+        // [소리 일원화] 소리는 여기서만 난다. 알림은 무음으로 띄운다.
+        // 백그라운드 위치 추적 중이므로 앱은 대개 살아 있다 —
+        // 앱이 죽어 있으면 애초에 도착 감지도 못 하므로 이 경로가 유일한 소리원이다.
+        await startAlarmSound();
+
+        // 1분간 반응이 없으면 소리·진동만 자동 종료. ongoing 알림은 남긴다.
+        if (globalStopTimer) clearTimeout(globalStopTimer);
+        globalStopTimer = setTimeout(() => {
+          stopAlarmSound();
+          Vibration.cancel();
+          globalStopTimer = null;
+          try { globalOnSilenced?.(); } catch (e) {}
+        }, ALARM_AUTO_STOP_MS);
+        break;
+      }
+    }
+  }
+});
+
+const SCREEN_HEIGHT = Dimensions.get('window').height;
+
+function AppContent() {
+  const insets = useSafeAreaInsets();
+  const [fontsLoaded] = useFonts({
+    'Inter-Light': require('./assets/fonts/Inter-Light.ttf'),
+    'Pretendard-Bold': require('./assets/fonts/Pretendard-Bold.ttf'),
+    'Pretendard-Regular': require('./assets/fonts/Pretendard-Regular.ttf'),
+  });
+  const [isLoading, setIsLoading] = useState(true);
+  const [screen, setScreen] = useState<Screen>('home');
+  const [selectedLine, setSelectedLine] = useState('');
+  const [search, setSearch] = useState('');
+
+  const [commuteRoutine, setCommuteRoutine] = useState<Routine>({ destinations: [] });
+  const [returnRoutine, setReturnRoutine] = useState<Routine>({ destinations: [] });
+  const [editingType, setEditingType] = useState<RoutineType | null>(null);
+  const [newDest, setNewDest] = useState<AlarmTarget | null>(null);
+  const [draftRoutine, setDraftRoutine] = useState<Routine>({ destinations: [] });
+
+  const [isActive, setIsActive] = useState(false);
+  const [activeRoutineType, setActiveRoutineType] = useState<ActiveRoutineType>(null);
+  const [activeTargets, setActiveTargets] = useState<AlarmTarget[]>([]);
+  const [arrivedMap, setArrivedMap] = useState<Record<string, boolean>>({});
+  const [distances, setDistances] = useState<Record<string, number>>({});
+
+  const [showAlarmModal, setShowAlarmModal] = useState(false);
+  /**
+   * 알람 화면 단계.
+   *  'ringing' — 소리가 울리는 중. '알람음 끄기' 하나만 보여준다.
+   *  'decide'  — 소리가 멎은 뒤. 그때서야 무엇을 할지 고르게 한다.
+   * 소리가 울리는 와중에 비슷한 두 버튼을 읽고 고르는 건 실제로 불가능했다.
+   */
+  const [alarmStage, setAlarmStage] = useState<'ringing' | 'decide'>('ringing');
+  // ── 루틴 목적지 순서 변경 ────────────────────────────────
+  // 라이브러리 없이 PanResponder + Animated로 직접 만든다.
+  // 목적지는 최대 5개라 드래그 중 리렌더가 나도 부담이 없다.
+  const [reorderMode, setReorderMode] = useState(false);
+  const [dragFrom, setDragFrom] = useState(-1);   // 집어 든 행
+  const [dragTo, setDragTo] = useState(-1);       // 지금 놓으면 갈 자리
+  const dragToRef = useRef(-1);                   // 제스처 중에는 state 대신 이 값을 읽는다
+  const dragY = useRef(new Animated.Value(0)).current;
+  const dragMeta = useRef({ rowH: 0 }).current;   // 행 높이 — onLayout에서 채운다
+
+  const moveDestination = (from: number, to: number) => {
+    setDraftRoutine(prev => {
+      const arr = [...prev.destinations];
+      const [item] = arr.splice(from, 1);
+      arr.splice(to, 0, item);
+      return { ...prev, destinations: arr };
+    });
+  };
+
+  /**
+   * 행마다 하나씩. 목적지 개수나 모드가 바뀔 때만 다시 만든다 —
+   * 드래그 도중에 새로 만들어지면 제스처 누적값(dy)이 끊긴다.
+   */
+  const destPanners = useMemo(() => {
+    const count = draftRoutine.destinations.length;
+    return Array.from({ length: count }, (_, idx) =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dy) > 3,
+        onPanResponderGrant: () => {
+          dragToRef.current = idx;
+          setDragFrom(idx);
+          setDragTo(idx);
+          dragY.setValue(0);
+        },
+        onPanResponderMove: (_e, g) => {
+          dragY.setValue(g.dy);
+          const h = dragMeta.rowH || 1;
+          const to = Math.max(0, Math.min(count - 1, idx + Math.round(g.dy / h)));
+          if (to !== dragToRef.current) {
+            dragToRef.current = to;
+            setDragTo(to);
+          }
+        },
+        onPanResponderRelease: () => {
+          const to = dragToRef.current;
+          if (to >= 0 && to !== idx) moveDestination(idx, to);
+          dragToRef.current = -1;
+          setDragFrom(-1);
+          setDragTo(-1);
+          dragY.setValue(0);
+        },
+        onPanResponderTerminate: () => {
+          dragToRef.current = -1;
+          setDragFrom(-1);
+          setDragTo(-1);
+          dragY.setValue(0);
+        },
+      })
+    );
+  }, [draftRoutine.destinations.length, reorderMode]);
+
+  /** 알람창을 내린 뒤 뜨는 확인창 — 무엇을 할지는 여기서 고른다 */
+  const [alarmDecision, setAlarmDecision] =
+    useState<{ trigger: Station; target: AlarmTarget | null } | null>(null);
+  const [currentArrivedStation, setCurrentArrivedStation] = useState<Station | null>(null);
+  // 역간판에 이전/다음역을 그리려면 '울린 역'만으로는 부족하고 하차역이 필요하다
+  const [currentAlarmTarget, setCurrentAlarmTarget] = useState<AlarmTarget | null>(null);
+  // 미리 보기인지 진짜 알람인지 — 설정 화면에 있는 동안 진짜 알람이 울릴 수도 있어서
+  // 화면(screen)이 아니라 이 플래그로 구분한다
+  const [isTestAlarm, setIsTestAlarm] = useState(false);
+
+  // ── 바텀시트 (현재 알람 보기) ──
+  const [showBottomSheet, setShowBottomSheet] = useState(false);
+  const sheetAnim = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+  const overlayAnim = useRef(new Animated.Value(0)).current;
+  const sheetDragY = useRef(new Animated.Value(0)).current;
+  const closeSheetRef = useRef<() => void>(() => {});
+
+  // ── [3번] 알람역/반경 선택 바텀시트 ──
+  // ctx: 'routine' = draftRoutine의 index번째, 'single' = 오늘은 어디
+  const [alarmPicker, setAlarmPicker] = useState<{ ctx: 'routine' | 'single'; index: number } | null>(null);
+  const pickerAnim = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+  const pickerOverlay = useRef(new Animated.Value(0)).current;
+  const pickerDragY = useRef(new Animated.Value(0)).current;
+  const closePickerRef = useRef<() => void>(() => {});
+  const [deleteConfirm, setDeleteConfirm] = useState<Station | null>(null);
+
+  const [showStopConfirm, setShowStopConfirm] = useState(false);
+  // 확인창을 어디서 띄웠는지 — 취소했을 때 알람 화면으로 되돌아가기 위해
+  const [stopConfirmFrom, setStopConfirmFrom] = useState<'sheet' | null>(null);
+
+  /**
+   * 전체 알람 종료 확인창 — 바텀시트 경로 전용.
+   *
+   * 알람이 울리는 중에는 이 경로를 쓰지 않는다. 알람 모달(전체화면 slide)이
+   * 내려가기 전에 확인 모달을 present하면 iOS가 그 present를 조용히 무시해서
+   * "버튼이 안 먹는다"로 보인다. 알람 중에는 확인 없이 바로 stopAlarm().
+   */
+  const askStopAll = (from: 'sheet') => {
+    setStopConfirmFrom(from);
+    closeSheetRef.current();
+    setTimeout(() => setShowStopConfirm(true), 350);
+  };
+
+  const cancelStopAll = () => {
+    setShowStopConfirm(false);
+    setStopConfirmFrom(null);
+  };
+
+  const [alarmUri, setAlarmUri] = useState<string | null>(null);
+  const [alarmName, setAlarmName] = useState<string>('기본 진동');
+  const [soundKey, setSoundKey] = useState<string>(DEFAULT_SOUND_KEY);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [sortOrder, setSortOrder] = useState<'name' | 'order'>('order');
+
+  const [moreMenuType, setMoreMenuType] = useState<RoutineType | null>(null);
+  const [renameModalType, setRenameModalType] = useState<RoutineType | null>(null);
+  const [renameInput, setRenameInput] = useState('');
+  const [resetConfirmType, setResetConfirmType] = useState<RoutineType | null>(null);
+
+  const watchRef = useRef<any>(null);
+  const fadeAnim = useRef(new Animated.Value(1)).current;
+  const alarmAutoStopRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ══ 바텀시트 공통 ══
+  const openBottomSheet = () => {
+    setShowBottomSheet(true);
+    sheetDragY.setValue(0);
+    Animated.parallel([
+      Animated.spring(sheetAnim, { toValue: 0, useNativeDriver: true, bounciness: 0 }),
+      Animated.timing(overlayAnim, { toValue: 1, duration: 300, useNativeDriver: true }),
+    ]).start();
+  };
+  const closeBottomSheet = () => {
+    Animated.parallel([
+      Animated.timing(sheetAnim, { toValue: SCREEN_HEIGHT, duration: 280, useNativeDriver: true }),
+      Animated.timing(overlayAnim, { toValue: 0, duration: 280, useNativeDriver: true }),
+      Animated.timing(sheetDragY, { toValue: 0, duration: 280, useNativeDriver: true }),
+    ]).start(() => setShowBottomSheet(false));
+  };
+  closeSheetRef.current = closeBottomSheet;
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dy) > 4,
+      onPanResponderMove: (_, gs) => sheetDragY.setValue(gs.dy > 0 ? gs.dy : Math.max(gs.dy, -16)),
+      onPanResponderRelease: (_, gs) => {
+        if (gs.dy > 90 || gs.vy > 1.2) closeSheetRef.current();
+        else Animated.spring(sheetDragY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
+      },
+    })
+  ).current;
+
+  // ══ [3번] 알람역 선택 시트 ══
+  const openAlarmPicker = (ctx: 'routine' | 'single', index: number) => {
+    setAlarmPicker({ ctx, index });
+    pickerDragY.setValue(0);
+    Animated.parallel([
+      Animated.spring(pickerAnim, { toValue: 0, useNativeDriver: true, bounciness: 0 }),
+      Animated.timing(pickerOverlay, { toValue: 1, duration: 300, useNativeDriver: true }),
+    ]).start();
+  };
+  const closeAlarmPicker = () => {
+    Animated.parallel([
+      Animated.timing(pickerAnim, { toValue: SCREEN_HEIGHT, duration: 280, useNativeDriver: true }),
+      Animated.timing(pickerOverlay, { toValue: 0, duration: 280, useNativeDriver: true }),
+      Animated.timing(pickerDragY, { toValue: 0, duration: 280, useNativeDriver: true }),
+    ]).start(() => setAlarmPicker(null));
+  };
+  closePickerRef.current = closeAlarmPicker;
+
+  const pickerPan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, gs) => Math.abs(gs.dy) > 4,
+      onPanResponderMove: (_, gs) => pickerDragY.setValue(gs.dy > 0 ? gs.dy : Math.max(gs.dy, -16)),
+      onPanResponderRelease: (_, gs) => {
+        if (gs.dy > 90 || gs.vy > 1.2) closePickerRef.current();
+        else Animated.spring(pickerDragY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
+      },
+    })
+  ).current;
+
+  /** 현재 시트가 편집 중인 타겟 */
+  const pickerTarget: AlarmTarget | null = useMemo(() => {
+    if (!alarmPicker) return null;
+    if (alarmPicker.ctx === 'single') return newDest;
+    return draftRoutine.destinations[alarmPicker.index] ?? null;
+  }, [alarmPicker, newDest, draftRoutine]);
+
+  const updatePickerTarget = (updater: (t: AlarmTarget) => AlarmTarget) => {
+    if (!alarmPicker) return;
+    if (alarmPicker.ctx === 'single') {
+      setNewDest(prev => (prev ? updater(prev) : prev));
+    } else {
+      setDraftRoutine(prev => ({
+        ...prev,
+        destinations: prev.destinations.map((d, i) => (i === alarmPicker.index ? updater(d) : d)),
+      }));
+    }
+  };
+
+  /** 지하철 — 알람역 체크 토글 */
+  const toggleTrigger = (st: Station) => {
+    updatePickerTarget(t => {
+      const exists = t.triggers.some(x => sameStation(x, st));
+      const triggers = exists ? t.triggers.filter(x => !sameStation(x, st)) : [...t.triggers, st];
+      return { ...t, triggers };
+    });
+  };
+
+  /** 버스 — 반경 선택 */
+  const setBusRadius = (r: number) => updatePickerTarget(t => ({ ...t, radius: r }));
+
+  // ══ 알림 채널 — 알람음별로 미리 전부 생성 ══
+  useEffect(() => { ensureAlarmChannels(); }, []);
+
+  useEffect(() => {
+    const subscription = Notifications.addNotificationResponseReceivedListener(response => {
+      // '알람 중지' 버튼 또는 알림 본문 탭 → 알람 정리 후 초기 상태로
+      if (response.actionIdentifier === 'dismiss') {
+        stopAlarm();
+        return;
+      }
+      const kind = (response.notification.request.content.data as any)?.kind;
+      if (kind === 'arrival' || kind === 'arrival-ongoing') {
+        // 본문을 탭했을 때는 앱만 띄우고 알람은 유지 — 사용자가 직접 중지해야 한다
+        setShowAlarmModal(true);
+      }
+    });
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      Animated.timing(fadeAnim, { toValue: 0, duration: 500, useNativeDriver: true })
+        .start(() => setIsLoading(false));
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const savedAlarmUri = await AsyncStorage.getItem('alarmUri');
+        const savedAlarmName = await AsyncStorage.getItem('alarmName');
+        const savedSoundKey = await AsyncStorage.getItem('alarmSoundKey');
+        const savedCommute = await AsyncStorage.getItem('commuteRoutine');
+        const savedReturn = await AsyncStorage.getItem('returnRoutine');
+        if (savedSoundKey && ALARM_SOUNDS.some(s => s.key === savedSoundKey)) {
+          setSoundKey(savedSoundKey);
+          globalAlarmSoundKey = savedSoundKey;
+        }
+        if (savedAlarmUri && savedAlarmName) {
+          setAlarmUri(savedAlarmUri);
+          setAlarmName(savedAlarmName);
+          globalAlarmUri = savedAlarmUri;
+        }
+        if (savedCommute) setCommuteRoutine(normalizeRoutine(JSON.parse(savedCommute)));
+        if (savedReturn) setReturnRoutine(normalizeRoutine(JSON.parse(savedReturn)));
+      } catch (e) {}
+    })();
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      await Location.requestForegroundPermissionsAsync();
+      await Location.requestBackgroundPermissionsAsync();
+      // 안드로이드 13+는 POST_NOTIFICATIONS 런타임 권한이 없으면 알림이 아예 안 뜬다
+      await Notifications.requestPermissionsAsync({
+        ios: { allowAlert: true, allowBadge: false, allowSound: true },
+      });
+      // 개별 try — 하나 실패해도 나머지가 멈추지 않도록
+      try {
+        await Audio.setAudioModeAsync({
+          playsInSilentModeIOS: true,
+          staysActiveInBackground: true, // iOS는 UIBackgroundModes에 "audio"가 있어야 동작
+          shouldDuckAndroid: false,      // 다른 앱 소리에 묻히지 않게
+        });
+      } catch (e) {}
+    })();
+    return () => { stopAlarm(); };
+  }, []);
+
+  useEffect(() => {
+    const backAction = () => {
+      if (deleteConfirm) { setDeleteConfirm(null); return true; }
+      if (alarmDecision) { cancelAlarmDecision(); return true; }
+      if (alarmPicker) { closeAlarmPicker(); return true; }
+      if (showBottomSheet) { closeBottomSheet(); return true; }
+      if (screen === 'selectStation') { setScreen('selectLine'); return true; }
+      if (screen === 'selectLine') {
+        if (editingType) setScreen('editRoutine');
+        else setScreen('home');
+        return true;
+      }
+      if (screen === 'editRoutine') { cancelEdit(); return true; }
+      if (screen === 'newDestination') { setScreen('home'); return true; }
+      if (screen === 'settings') { setScreen('home'); return true; }
+      return false;
+    };
+    const backHandler = BackHandler.addEventListener('hardwareBackPress', backAction);
+    return () => backHandler.remove();
+  }, [screen, editingType, showBottomSheet, alarmPicker, deleteConfirm, alarmDecision]);
+
+  /** 내장 알람음 선택 — 고르면 사용자 지정 파일은 해제된다 */
+  const selectBuiltInSound = async (key: string) => {
+    setSoundKey(key);
+    globalAlarmSoundKey = key;
+    setAlarmUri(null);
+    globalAlarmUri = null;
+    setAlarmName(soundByKey(key).label);
+    try {
+      await AsyncStorage.setItem('alarmSoundKey', key);
+      await AsyncStorage.removeItem('alarmUri');
+      await AsyncStorage.removeItem('alarmName');
+    } catch (e) {}
+    previewBuiltInSound(key);
+  };
+
+  /** 미리듣기 — 한 번만 재생하고 4초 뒤 정지 */
+  const previewBuiltInSound = async (key: string) => {
+    setPreviewKey(key);
+    const prevGlobal = globalAlarmUri;
+    globalAlarmUri = null;
+    const prevKey = globalAlarmSoundKey;
+    globalAlarmSoundKey = key;
+    await startAlarmSound(false);
+    globalAlarmUri = prevGlobal;
+    globalAlarmSoundKey = prevKey;
+    setTimeout(() => { stopAlarmSound(); setPreviewKey(null); }, 4000);
+  };
+
+  const pickAlarmSound = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ type: 'audio/*', copyToCacheDirectory: true });
+      if (!result.canceled && result.assets.length > 0) {
+        const file = result.assets[0];
+        setAlarmUri(file.uri);
+        setAlarmName(file.name);
+        globalAlarmUri = file.uri;
+        await AsyncStorage.setItem('alarmUri', file.uri);
+        await AsyncStorage.setItem('alarmName', file.name);
+      }
+    } catch (e) {}
+  };
+
+  const resetAlarmSound = async () => {
+    setAlarmUri(null);
+    globalAlarmUri = null;
+    setAlarmName(soundByKey(soundKey).label);
+    await AsyncStorage.removeItem('alarmUri');
+    await AsyncStorage.removeItem('alarmName');
+  };
+
+  const filteredStations = stations
+    .filter(s => s.line === selectedLine && s.name.includes(search))
+    .sort((a, b) => sortOrder === 'name' ? a.name.localeCompare(b.name, 'ko') : a.order - b.order);
+
+  const selectLine = (line: string) => { setSelectedLine(line); setSearch(''); setScreen('selectStation'); };
+  const getRoutine = (type: RoutineType) => (type === 'commute' ? commuteRoutine : returnRoutine);
+  const routineDefaultLabel = (type: RoutineType) => (type === 'commute' ? '출근 루틴' : '퇴근 루틴');
+  const routineDisplayName = (type: RoutineType) => getRoutine(type).name || routineDefaultLabel(type);
+  const routineAccentColor = (type: RoutineType) => (type === 'commute' ? '#2196F3' : '#64B5F6');
+
+  const saveRoutine = async (type: RoutineType, updated: Routine) => {
+    if (type === 'commute') { setCommuteRoutine(updated); await AsyncStorage.setItem('commuteRoutine', JSON.stringify(updated)); }
+    else { setReturnRoutine(updated); await AsyncStorage.setItem('returnRoutine', JSON.stringify(updated)); }
+  };
+
+  const beginEdit = (type: RoutineType) => {
+    setReorderMode(false);
+    const current = getRoutine(type);
+    setDraftRoutine({ ...current, destinations: current.destinations.map(d => ({ ...d, triggers: [...d.triggers] })) });
+    setEditingType(type);
+    setScreen('editRoutine');
+  };
+
+  const commitEdit = async () => {
+    setReorderMode(false);
+    if (editingType) await saveRoutine(editingType, draftRoutine);
+    setEditingType(null);
+    setDraftRoutine({ destinations: [] });
+    setScreen('home');
+  };
+
+  const cancelEdit = () => {
+    setReorderMode(false);
+    setEditingType(null);
+    setDraftRoutine({ destinations: [] });
+    setScreen('home');
+  };
+
+  const resetRoutine = async (type: RoutineType) => {
+    await saveRoutine(type, { destinations: [] });
+    setResetConfirmType(null);
+    setMoreMenuType(null);
+  };
+
+  const openRenameModal = (type: RoutineType) => {
+    setRenameInput(getRoutine(type).name || '');
+    setRenameModalType(type);
+    setMoreMenuType(null);
+  };
+
+  const confirmRename = async () => {
+    if (!renameModalType) return;
+    const trimmed = renameInput.trim();
+    await saveRoutine(renameModalType, { ...getRoutine(renameModalType), name: trimmed.length > 0 ? trimmed : undefined });
+    setRenameModalType(null);
+  };
+
+  /** [3번] 역 선택 → 목록에 올린 뒤 곧바로 알람역 시트 열기 */
+  const selectStation = (station: Station) => {
+    const target: AlarmTarget = {
+      station,
+      triggers: [station],
+      radius: isBusLine(station.line) ? Math.max(BUS_DEFAULT_RADIUS, station.minRadius ?? 0) : undefined,
+    };
+    if (editingType) {
+      if (draftRoutine.destinations.length >= 5) return;
+      const newIndex = draftRoutine.destinations.length;
+      setDraftRoutine(prev => ({ ...prev, destinations: [...prev.destinations, target] }));
+      setScreen('editRoutine');
+      setTimeout(() => openAlarmPicker('routine', newIndex), 300);
+    } else {
+      setNewDest(target);
+      setScreen('newDestination');
+      setTimeout(() => openAlarmPicker('single', 0), 300);
+    }
+  };
+
+  const removeTarget = () => {
+    if (!alarmPicker) return;
+    if (alarmPicker.ctx === 'single') {
+      setNewDest(null);
+      closeAlarmPicker();
+      setScreen('selectLine');
+    } else {
+      const idx = alarmPicker.index;
+      setDraftRoutine(prev => ({ ...prev, destinations: prev.destinations.filter((_, i) => i !== idx) }));
+      closeAlarmPicker();
+    }
+    setDeleteConfirm(null);
+  };
+
+  const startSound = async () => { await startAlarmSound(); };
+
+  const silenceAlarm = async () => {
+    setAlarmStage('decide');
+    Vibration.cancel();
+    await stopAlarmSound();
+    if (alarmAutoStopRef.current) { clearTimeout(alarmAutoStopRef.current); alarmAutoStopRef.current = null; }
+    if (globalStopTimer) { clearTimeout(globalStopTimer); globalStopTimer = null; }
+  };
+
+  const startAlarm = async (targets: AlarmTarget[], type: ActiveRoutineType = 'single') => {
+    if (targets.length === 0) return;
+    setIsActive(true);
+    setActiveRoutineType(type);
+    setActiveTargets(targets);
+    setArrivedMap({});
+    setDistances({});
+    globalTargets = targets;
+    globalArrivedMap = {};
+    globalFiredMap = {};
+    resetFixFilter();
+    const accBudget = accuracyBudget(targets);
+
+    setNewDest(null);
+    setScreen('home');
+
+    watchRef.current = await Location.watchPositionAsync(
+      LOCATION_BASE_OPTIONS,
+      async (loc) => {
+        // 거리 표시(UI)는 어떤 좌표든 그리고, 도착 '판정'만 필터를 통과한 좌표로 한다
+        const usable = isFixUsable(loc, accBudget);
+        const newDistances: Record<string, number> = {};
+        const newArrivedMap = { ...globalArrivedMap };
+        for (const t of targets) {
+          const key = targetKey(t);
+          if (newArrivedMap[key]) continue;
+          // 여러 알람역 중 가장 가까운 거리 표시
+          let best = Infinity;
+          let hit: Station | null = null;
+          for (const trigger of t.triggers) {
+            const dist = getDistance(loc.coords.latitude, loc.coords.longitude, trigger.latitude, trigger.longitude);
+            if (dist < best) best = dist;
+            if (usable && !globalFiredMap[trigKey(t, trigger)] && dist <= radiusFor(t, trigger)) hit = trigger;
+          }
+          newDistances[key] = best;
+          if (hit) {
+            globalFiredMap[trigKey(t, hit)] = true;
+            // 알람역이 아직 남아 있으면 목적지는 '도착'으로 넘기지 않는다 —
+            // 그래야 다음 알람역에서 한 번 더 울린다
+            if (!hasPendingTrigger(t)) {
+              newArrivedMap[key] = true;
+              globalArrivedMap[key] = true;
+            }
+            setIsTestAlarm(false);
+            setCurrentArrivedStation(hit);
+            setCurrentAlarmTarget(t);
+            setAlarmStage('ringing');
+            setAlarmDecision(null);
+            setShowAlarmModal(true);
+            Vibration.vibrate(ALARM_VIBRATION_PATTERN, true);
+            await startSound();
+            // 확장 알림(heads-up) + ongoing 알림 — 화면을 덮지 않고 알림창에서 알린다
+            await presentArrivalNotification(
+              t.station.name,
+              t.station.line,
+              hit.name === t.station.name
+                ? '목적지에 도착했어요'
+                : `${hit.name} — 다음이 ${t.station.name}이에요`
+            );
+            if (alarmAutoStopRef.current) clearTimeout(alarmAutoStopRef.current);
+            alarmAutoStopRef.current = setTimeout(() => { silenceAlarm(); }, ALARM_AUTO_STOP_MS);
+          }
+        }
+        setDistances(prev => ({ ...prev, ...newDistances }));
+        setArrivedMap(newArrivedMap);
+      }
+    );
+
+    try {
+      await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
+        ...LOCATION_BASE_OPTIONS,
+        ...LOCATION_TASK_IOS_OPTIONS,
+        foregroundService: { notificationTitle: '여긴어디 알람 대기중!', notificationBody: '도착하면 깨워드릴게요 😊', killServiceOnDestroy: false },
+      });
+    } catch (e) {}
+  };
+
+  /** 소리·진동·알림·화면만 정리. 알람역 상태는 건드리지 않는다 */
+  const closeAlarmScreen = async () => {
+    await silenceAlarm();
+    setShowAlarmModal(false);
+    setIsTestAlarm(false);
+    setCurrentArrivedStation(null);
+    setCurrentAlarmTarget(null);
+    await dismissArrivalNotifications();
+  };
+
+  /** '지금 알람 끄기' — 지금 울리는 것만 끄고 남은 알람역은 그대로 살려둔다 */
+  const snoozeCurrentAlarm = async () => {
+    await closeAlarmScreen();
+  };
+
+  /** '이번 역 알람 끄기' — 이 목적지의 남은 알람역까지 전부 끝낸다 */
+  const dismissCurrentAlarm = async () => {
+    const t = currentAlarmTarget;
+    if (t) {
+      const key = targetKey(t);
+      for (const st of t.triggers) globalFiredMap[trigKey(t, st)] = true;
+      globalArrivedMap[key] = true;
+      setArrivedMap(prev => ({ ...prev, [key]: true }));
+    }
+    await closeAlarmScreen();
+    const remaining = globalTargets.filter(x => !globalArrivedMap[targetKey(x)]);
+    if (remaining.length === 0) await stopAlarm();
+  };
+
+  const stopAlarm = async () => {
+    await silenceAlarm();
+    if (watchRef.current) { watchRef.current.remove(); watchRef.current = null; }
+    setShowAlarmModal(false);
+    setIsTestAlarm(false);
+    setCurrentArrivedStation(null);
+    setCurrentAlarmTarget(null);
+    await dismissArrivalNotifications();
+    try {
+      const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_LOCATION_TASK);
+      if (isRegistered) await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK);
+    } catch (e) {}
+    globalTargets = [];
+    globalArrivedMap = {};
+    globalFiredMap = {};
+    resetFixFilter();
+    setIsActive(false);
+    setActiveRoutineType(null);
+    setActiveTargets([]);
+    setArrivedMap({});
+    setDistances({});
+    setShowStopConfirm(false);
+    closeBottomSheet();
+  };
+
+  const lineColor = (line: string) => LINE_COLORS[line] || '#888';
+  const formatDistance = (m: number) => m >= 1000 ? (m / 1000).toFixed(1) + ' km' : m + ' m';
+
+  // 백그라운드에서 1분 자동 종료로 소리가 멎으면, 버튼을 안 눌렀어도 2단계로 넘긴다
+  globalOnSilenced = () => setAlarmStage('decide');
+
+  // 백그라운드 태스크가 먼저 도착을 감지했을 때도 알람 화면이 뜨도록 연결해 둔다
+  globalOnArrivalUI = (trigger: Station, target: AlarmTarget) => {
+    setIsTestAlarm(false);
+    setCurrentArrivedStation(trigger);
+    setCurrentAlarmTarget(target);
+    setAlarmStage('ringing');
+    setAlarmDecision(null);
+    setShowAlarmModal(true);
+  };
+
+  // ══ 알람 화면 — 지하철 역간판 컨셉 ══
+  /** 간판 본체. trigger = 실제로 알람이 울린 역, target = 하차역 정보 */
+  const renderAlarmBoard = (trigger: Station, target: AlarmTarget | null) => {
+    const color = lineColor(trigger.line);
+    const dest = target?.station ?? trigger;
+
+    // 버스는 '역간판'이 없으므로 정류장 이름만 알약에 담고 반경을 아래에 적는다
+    if (isBusLine(trigger.line)) {
+      const r = target?.radius ?? Math.max(BUS_DEFAULT_RADIUS, dest.minRadius ?? 0);
+      return (
+        <View style={styles.boardWrap}>
+          <View style={[styles.board, { borderColor: color }]}>
+            <View style={styles.boardNameBox}>
+              <Text style={styles.boardName} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.45}>
+                {dest.name}
+              </Text>
+            </View>
+          </View>
+          <Text style={[styles.boardSub, { color }]}>{trigger.line} · 약 {r}m 전</Text>
+        </View>
+      );
+    }
+
+    const { prev, next } = getAdjacent(trigger);
+    const isDest = (st: Station | null) => !!st && !sameStation(trigger, dest) && sameStation(st, dest);
+
+    return (
+      <View style={styles.boardWrap}>
+        <View style={[styles.board, { borderColor: color }]}>
+          <View style={[styles.boardBadge, { backgroundColor: color }]}>
+            <Text style={styles.boardBadgeText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5}>
+              {lineBadgeText(trigger.line)}
+            </Text>
+          </View>
+          {/* 이름은 배지 오른쪽 끝 ~ 알약 안쪽 오른쪽 끝의 정중앙에 온다 */}
+          <View style={styles.boardNameBox}>
+            <Text style={styles.boardName} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.45}>
+              {trigger.name}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.boardNeighborRow}>
+          <View style={styles.boardNeighborSide}>
+            {prev
+              ? <Text style={[styles.boardNeighbor, isDest(prev) && { color, fontWeight: '800' }]} numberOfLines={1}>← {prev.name}</Text>
+              : <Text style={styles.boardTerminal}>종점이에요!</Text>}
+          </View>
+          <View style={styles.boardNeighborSide}>
+            {next
+              ? <Text style={[styles.boardNeighbor, styles.boardTextRight, isDest(next) && { color, fontWeight: '800' }]} numberOfLines={1}>{next.name} →</Text>
+              : <Text style={[styles.boardTerminal, styles.boardTextRight]}>종점이에요!</Text>}
+          </View>
+        </View>
+      </View>
+    );
+  };
+
+  /**
+   * [1단계] 소리부터 멈추고 알람창을 내린다. 그 다음에 확인창으로 무엇을 할지 묻는다.
+   * 버튼 글자만 바뀌면 "눌렸나?" 싶어서, 화면이 실제로 바뀌는 쪽으로 잡았다.
+   */
+  const openAlarmDecision = async () => {
+    const trigger = currentArrivedStation;
+    const target = currentAlarmTarget;
+    await silenceAlarm();
+    setShowAlarmModal(false);
+    if (trigger) setAlarmDecision({ trigger, target });
+  };
+
+  /** 확인창 취소 — 알람은 그대로 두고 알람창으로 돌아간다 (소리는 이미 멎어 있다) */
+  const cancelAlarmDecision = () => {
+    setAlarmDecision(null);
+    setShowAlarmModal(true);
+  };
+
+  /** 남은 알람역에서 다시 울리게 두고 이번 알람만 넘긴다 */
+  const keepAlarmForNextTrigger = async () => {
+    setAlarmDecision(null);
+    await snoozeCurrentAlarm();
+  };
+
+  /** 이 목적지의 알람을 끝낸다 */
+  const endAlarmFromDecision = async () => {
+    setAlarmDecision(null);
+    await dismissCurrentAlarm();
+  };
+
+  /** [2단계] 알람창이 내려간 뒤 뜨는 확인창 */
+  const renderAlarmDecision = () => {
+    const d = alarmDecision;
+    const dest = d?.target?.station ?? d?.trigger ?? null;
+    // 이 목적지에 아직 안 울린 알람역이 남아 있으면 물어볼 게 둘이 된다
+    const pending = d && d.target ? nextTriggerAfter(d.target, d.trigger) : null;
+    return (
+      <Modal visible={d !== null} transparent animationType="fade" onRequestClose={cancelAlarmDecision}>
+        <View style={styles.menuOverlay}>
+          <View style={styles.menuSheet}>
+            <Text style={styles.menuTitle}>{dest?.name ?? '이 역'} 알람을 끌까요?</Text>
+            {pending && (
+              <Text style={styles.decisionSub}>끄지 않으면 {pending.name}에서 다시 울려요</Text>
+            )}
+            {pending ? (
+              <>
+                <TouchableOpacity style={[styles.decisionBtn, { backgroundColor: '#2196F3' }]} onPress={keepAlarmForNextTrigger}>
+                  <Text style={styles.decisionBtnText}>{pending.name}에서 다시 알림</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.decisionBtn, { backgroundColor: '#eee' }]} onPress={endAlarmFromDecision}>
+                  <Text style={[styles.decisionBtnText, { color: '#666' }]}>알람 끄기</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity style={[styles.decisionBtn, { backgroundColor: '#2196F3' }]} onPress={endAlarmFromDecision}>
+                  <Text style={styles.decisionBtnText}>알람 끄기</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.decisionBtn, { backgroundColor: '#eee' }]} onPress={cancelAlarmDecision}>
+                  <Text style={[styles.decisionBtnText, { color: '#888' }]}>취소</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
+  /**
+   * 알람 전체화면. test=true면 설정의 '알람 테스트' 미리보기.
+   * '전체 알람 종료'는 확인창 없이 곧바로 stopAlarm() — 모달 위에 모달을
+   * 올리지 않는 것이 이 버튼이 안 먹던 원인의 해결책이다.
+   */
+  const renderAlarmModal = () => {
+    const test = isTestAlarm;
+    const trigger = test ? TEST_STATION : currentArrivedStation;
+    const target = test ? TEST_TARGET : currentAlarmTarget;
+    const dest = target?.station ?? trigger;
+    const isFinal = !trigger || !dest || sameStation(trigger, dest);
+    return (
+      <>
+      <Modal visible={showAlarmModal} transparent={false} animationType="slide">
+        <View style={[styles.alarmScreen, { paddingTop: insets.top + 8, paddingBottom: insets.bottom + 12 }]}>
+          <View style={styles.alarmBody}>
+            <Text style={styles.alarmHeadline} numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.7}>
+              {isFinal ? '지금 내리세요!' : '다음 역에서 내리세요!'}
+            </Text>
+            {trigger && renderAlarmBoard(trigger, target)}
+            {test && <Text style={styles.alarmTestSub}>미리 보기예요 · 5초 후 자동으로 꺼져요</Text>}
+          </View>
+
+          <View>
+            {/*
+              소리가 울리는 동안 고를 것은 하나뿐이다. 소리부터 멈추고 알람창이 내려간 뒤,
+              무엇을 할지는 확인창에서 묻는다(renderAlarmDecision).
+              미리 보기(5초)는 단계를 나누지 않는다.
+            */}
+            {!test ? (
+              <TouchableOpacity
+                style={styles.alarmPrimaryBtn}
+                onPress={() => { openAlarmDecision(); }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={styles.alarmPrimaryText}>
+                  {alarmStage === 'ringing' ? '알람음 끄기' : '알람 정리하기'}
+                </Text>
+                <Text style={styles.alarmPrimarySub}>
+                  {alarmStage === 'ringing' ? '소리와 진동만 멈춰요' : '소리는 이미 멎었어요'}
+                </Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={styles.alarmPrimaryBtn}
+                onPress={() => { dismissCurrentAlarm(); }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={styles.alarmPrimaryText}>확인 — 미리 보기 끄기</Text>
+              </TouchableOpacity>
+            )}
+            {!test && (
+              <TouchableOpacity
+                style={styles.alarmStopAllBtn}
+                onPress={() => { stopAlarm(); }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={styles.alarmStopAllText}>전체 알람 종료</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </Modal>
+      {renderAlarmDecision()}
+      </>
+    );
+  };
+
+  /** [3번] 루틴 목록의 축소판 노선줄 */
+  const MiniTrack = ({ target }: { target: AlarmTarget }) => {
+    const color = lineColor(target.station.line);
+    if (isBusLine(target.station.line)) {
+      const r = target.radius ?? Math.max(BUS_DEFAULT_RADIUS, target.station.minRadius ?? 0);
+      return <Text style={[styles.miniLabel, { color }]}>{r}m 전</Text>;
+    }
+    const { prev, next } = getAdjacent(target.station);
+    const slots: (Station | null)[] = [prev, target.station, next];
+    return (
+      <View style={styles.miniTrack}>
+        <View style={[styles.miniLine, { backgroundColor: color }]} />
+        {slots.map((st, i) => {
+          const on = st ? target.triggers.some(x => sameStation(x, st)) : false;
+          return (
+            <View
+              key={i}
+              style={[
+                styles.miniDot,
+                { borderColor: st ? color : '#DDD', backgroundColor: on ? color : '#fff' },
+              ]}
+            />
+          );
+        })}
+      </View>
+    );
+  };
+
+  const renderRoutineCard = (type: RoutineType) => {
+    const routine = getRoutine(type);
+    const accent = routineAccentColor(type);
+    const isThisActive = activeRoutineType === type;
+    const isOtherActive = isActive && !isThisActive;
+    const transfers = countTransfers(routine.destinations);
+    const lastDest = routine.destinations.length > 0 ? routine.destinations[routine.destinations.length - 1] : null;
+
+    return (
+      <View key={type} style={[styles.routineCard, isThisActive && { borderWidth: 2, borderColor: accent }, isOtherActive && { opacity: 0.45 }]}>
+        <View style={styles.routineCardHeader}>
+          <View style={styles.routineLabelRow}>
+            <Text style={styles.routineLabel}>{routineDisplayName(type)}</Text>
+            {isThisActive && (
+              <View style={[styles.activeTag, { backgroundColor: accent + '25' }]}>
+                <Text style={[styles.activeTagText, { color: accent }]}>실행중</Text>
+              </View>
+            )}
+          </View>
+          <TouchableOpacity disabled={isOtherActive} onPress={() => setMoreMenuType(type)} hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}>
+            <Text style={[styles.moreBtnText, isOtherActive && { opacity: 0.3 }]}>⋮</Text>
+          </TouchableOpacity>
+        </View>
+
+        {routine.destinations.length > 0 ? (
+          <>
+            {lastDest && <Text style={styles.routineDestText}>{lastDest.station.name}</Text>}
+            {routine.destinations.length > 1 && transfers > 0 && (
+              <Text style={styles.transferText}>⇄ 환승 {transfers}회</Text>
+            )}
+            {isThisActive ? (
+              <TouchableOpacity style={[styles.routineRunBtn, { backgroundColor: accent }]} onPress={openBottomSheet}>
+                <Text style={styles.routineRunBtnText}>● 실행중 · 알람 보기</Text>
+              </TouchableOpacity>
+            ) : isOtherActive ? (
+              <View style={[styles.routineRunBtn, { backgroundColor: '#E0E0E0' }]}>
+                <Text style={[styles.routineRunBtnText, { color: '#aaa' }]}>다른 알람 실행중</Text>
+              </View>
+            ) : (
+              <TouchableOpacity style={[styles.routineRunBtn, { backgroundColor: accent }]} onPress={() => startAlarm(routine.destinations, type)}>
+                <Text style={styles.routineRunBtnText}>▶ {routineDisplayName(type)} 시작</Text>
+              </TouchableOpacity>
+            )}
+          </>
+        ) : (
+          <TouchableOpacity onPress={() => beginEdit(type)}>
+            <Text style={styles.routineEmpty}>목적지를 설정해 주세요 →</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    );
+  };
+
+  // ══ [3번] 알람역/반경 선택 시트 ══
+  const renderAlarmPicker = () => {
+    if (!alarmPicker || !pickerTarget) return null;
+    const st = pickerTarget.station;
+    const color = lineColor(st.line);
+    const bus = isBusLine(st.line);
+    const { prev, next } = getAdjacent(st);
+    const options = bus ? busRadiusOptions(st) : [];
+    const currentRadius = pickerTarget.radius ?? Math.max(BUS_DEFAULT_RADIUS, st.minRadius ?? 0);
+
+    const Node = ({ station }: { station: Station | null }) => {
+      if (!station) {
+        return (
+          <View style={styles.nodeSlot}>
+            <View style={[styles.nodeCircle, { borderColor: '#DDD', backgroundColor: '#F7F7F7' }]} />
+            <Text style={styles.nodeTerminal}>{st.isTerminal ? '종점이에요!' : ''}</Text>
+          </View>
+        );
+      }
+      const on = pickerTarget.triggers.some(x => sameStation(x, station));
+      const isDest = sameStation(station, st);
+      return (
+        <TouchableOpacity style={styles.nodeSlot} activeOpacity={0.7} onPress={() => toggleTrigger(station)}>
+          <View style={[styles.nodeCircle, { borderColor: color, backgroundColor: on ? color : '#fff' }]}>
+            {on && <Text style={styles.nodeCheck}>✓</Text>}
+          </View>
+          <Text style={[styles.nodeName, on && { color: '#222' }]} numberOfLines={2}>{station.name}</Text>
+          {isDest && <Text style={styles.nodeSub}>하차역</Text>}
+        </TouchableOpacity>
+      );
+    };
+
+    return (
+      <>
+        <Animated.View style={[styles.sheetOverlay, { opacity: pickerOverlay }]}>
+          <TouchableOpacity style={{ flex: 1 }} onPress={closeAlarmPicker} />
+        </Animated.View>
+        <Animated.View style={[
+          styles.bottomSheet,
+          { paddingBottom: 24 + insets.bottom },
+          { transform: [{ translateY: Animated.add(pickerAnim, pickerDragY) }] },
+        ]}>
+          <View {...pickerPan.panHandlers} style={styles.sheetHandleArea}>
+            <View style={styles.sheetHandle} />
+          </View>
+
+          <View style={styles.pickerHeader}>
+            <View style={[styles.lineBadge, { backgroundColor: color }]}>
+              <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{st.line}</Text>
+            </View>
+            <Text style={styles.pickerStation}>{st.name} 하차</Text>
+          </View>
+
+          {bus ? (
+            <>
+              <Text style={styles.pickerGuide}>몇 미터 전에 알려드릴까요?</Text>
+              <View style={styles.radiusRow}>
+                {options.map(r => {
+                  const on = currentRadius === r;
+                  return (
+                    <TouchableOpacity
+                      key={r}
+                      style={[styles.radiusBtn, on && { backgroundColor: color, borderColor: color }]}
+                      onPress={() => setBusRadius(r)}
+                    >
+                      <Text style={[styles.radiusText, on && { color: '#fff' }]}>{r}m</Text>
+                      {r === BUS_DEFAULT_RADIUS && <Text style={[styles.radiusHint, on && { color: '#fff' }]}>권장</Text>}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              {st.minRadius ? (
+                <Text style={styles.pickerTip}>이 정류장은 {st.minRadius}m보다 가까운 설정을 지원하지 않아요.</Text>
+              ) : (
+                <Text style={styles.pickerTip}>하차벨을 누를 시간을 생각하면 200m를 권해요.</Text>
+              )}
+            </>
+          ) : (
+            <>
+              <Text style={styles.pickerGuide}>알람이 울릴 역을 선택해주세요</Text>
+              <View style={styles.trackWrap}>
+                <View style={[styles.trackLine, styles.trackLeft, { backgroundColor: prev ? color : '#E0E0E0' }]} />
+                <View style={[styles.trackLine, styles.trackRight, { backgroundColor: next ? color : '#E0E0E0' }]} />
+                <View style={styles.trackRow}>
+                  <Node station={prev} />
+                  <Node station={st} />
+                  <Node station={next} />
+                </View>
+              </View>
+              <Text style={styles.pickerTip}>원하는 하차역이 없다면, 다른 노선을 고른 건 아닐까요?</Text>
+            </>
+          )}
+
+          <View style={styles.sheetBtnGroup}>
+            <TouchableOpacity onPress={closeAlarmPicker}>
+              <Text style={styles.pickerConfirm}>확인</Text>
+            </TouchableOpacity>
+            <View style={styles.comboDivider} />
+            <TouchableOpacity onPress={() => setDeleteConfirm(st)}>
+              <Text style={styles.pickerDelete}>루틴에서 제외하기</Text>
+            </TouchableOpacity>
+          </View>
+        </Animated.View>
+
+        <Modal visible={deleteConfirm !== null} transparent animationType="fade" onRequestClose={() => setDeleteConfirm(null)}>
+          <View style={styles.menuOverlay}>
+            <View style={styles.menuSheet}>
+              <Text style={styles.menuTitle}>{deleteConfirm?.name}역의 알람을 삭제할까요?</Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#eee' }]} onPress={() => setDeleteConfirm(null)}>
+                  <Text style={{ color: '#888', fontWeight: '600' }}>취소</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#E24B4A' }]} onPress={removeTarget}>
+                  <Text style={{ color: '#fff', fontWeight: '600' }}>삭제</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      </>
+    );
+  };
+
+  // ══ 로딩 ══
+  if (isLoading) {
+    return (
+      <Animated.View style={[styles.loadingContainer, { opacity: fadeAnim }]}>
+        <Text style={styles.loadingBrand}>LAZY HUMANS</Text>
+        <View style={styles.loadingCenter}>
+          <Image source={require('./assets/whereami-transparent.png')} style={styles.loadingIcon} resizeMode="contain" />
+          <Text style={styles.loadingTitle}>여긴어디</Text>
+          <Text style={styles.loadingSubtitle}>
+            {'길은 이미 알고 있으니까,\n내리는 것만 알려드릴게요.'}
+          </Text>
+        </View>
+      </Animated.View>
+    );
+  }
+
+  // ══ [1번] 설정 — 섹션으로 정리 ══
+  if (screen === 'settings') {
+    return (
+      <SafeAreaView style={styles.container}>
+        {renderAlarmModal()}
+
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 + insets.bottom }}>
+          <TouchableOpacity onPress={() => setScreen('home')} style={styles.backBtn}>
+            <Text style={styles.backText}>← 돌아가기</Text>
+          </TouchableOpacity>
+          <Text style={styles.title}>설정</Text>
+
+          {/* 알람음 */}
+          <Text style={styles.sectionHeader}>알람음</Text>
+          <View style={styles.card}>
+            {ALARM_SOUNDS.map((s, i) => {
+              const selected = !alarmUri && soundKey === s.key;
+              return (
+                <View key={s.key}>
+                  {i > 0 && <View style={styles.rowDivider} />}
+                  <TouchableOpacity style={styles.soundRow} onPress={() => selectBuiltInSound(s.key)}>
+                    <View style={[styles.soundCheck, selected && styles.soundCheckOn]}>
+                      {selected && <Text style={styles.soundCheckMark}>✓</Text>}
+                    </View>
+                    <View style={styles.soundTextBox}>
+                      <Text style={[styles.soundLabel, selected && { color: '#2196F3', fontWeight: '700' }]}>
+                        {s.label}
+                      </Text>
+                      <Text style={styles.soundDesc}>{s.desc}</Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.soundPlayBtn}
+                      onPress={() => previewBuiltInSound(s.key)}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    >
+                      <Text style={styles.soundPlayText}>{previewKey === s.key ? '■' : '▶'}</Text>
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+            <View style={styles.rowDivider} />
+            <TouchableOpacity style={styles.soundRow} onPress={pickAlarmSound}>
+              <View style={[styles.soundCheck, !!alarmUri && styles.soundCheckOn]}>
+                {!!alarmUri && <Text style={styles.soundCheckMark}>✓</Text>}
+              </View>
+              <View style={styles.soundTextBox}>
+                <Text style={[styles.soundLabel, !!alarmUri && { color: '#2196F3', fontWeight: '700' }]}>
+                  내 파일에서 선택
+                </Text>
+                <Text style={styles.soundDesc}>{alarmUri ? alarmName : '기기에 저장된 음악·오디오 파일'}</Text>
+              </View>
+              <Text style={styles.rowChevron}>›</Text>
+            </TouchableOpacity>
+            {alarmUri && (
+              <>
+                <View style={styles.rowDivider} />
+                <TouchableOpacity style={styles.rowBtn} onPress={resetAlarmSound}>
+                  <Text style={[styles.rowBtnText, { color: '#888' }]}>기본 알람음으로 되돌리기</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+          <Text style={styles.sectionFooter}>
+            이어폰을 꽂아도 알람은 이 기기 스피커로 함께 울려요.
+            {'\n'}알람은 1분 뒤 자동으로 조용해지고, 알림은 '알람 중지'를 누를 때까지 남아 있어요.
+            {alarmUri ? '\n내 파일을 고르면 앱이 꺼져 있을 때는 소리가 나지 않을 수 있어요.' : ''}
+          </Text>
+
+          {/* 테스트 */}
+          <Text style={styles.sectionHeader}>테스트</Text>
+          <View style={styles.card}>
+            <TouchableOpacity style={styles.rowBtn} onPress={async () => {
+              setIsTestAlarm(true);
+              setShowAlarmModal(true);
+              Vibration.vibrate([0, 500, 500], true);
+              await startSound();
+              setTimeout(() => { silenceAlarm(); setShowAlarmModal(false); setIsTestAlarm(false); }, 5000);
+            }}>
+              <Text style={styles.rowBtnText}>도착 알람 미리 보기 (2호선 잠실)</Text>
+              <Text style={styles.rowChevron}>›</Text>
+            </TouchableOpacity>
+            <View style={styles.rowDivider} />
+            <TouchableOpacity style={styles.rowBtn} onPress={async () => {
+              // 실제 알람과 같은 채널·같은 구성으로 쏴야 의미가 있다.
+              // 앱을 내려두고 2초 안에 홈으로 나가면 heads-up이 뜨는 걸 볼 수 있다.
+              setTimeout(() => {
+                presentArrivalNotification('잠실', '2호선', '알림창 테스트예요');
+              }, 2000);
+            }}>
+              <Text style={styles.rowBtnText}>알림창 테스트 (2초 후)</Text>
+              <Text style={styles.rowChevron}>›</Text>
+            </TouchableOpacity>
+            <View style={styles.rowDivider} />
+            <TouchableOpacity style={styles.rowBtn} onPress={dismissArrivalNotifications}>
+              <Text style={[styles.rowBtnText, { color: '#888' }]}>테스트 알림 지우기</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.sectionFooter}>알림이 뜨지 않으면 시스템 설정에서 알림 권한을 확인해 주세요.</Text>
+
+          {/* 정보 */}
+          <Text style={styles.sectionHeader}>정보</Text>
+          <View style={styles.card}>
+            <View style={styles.rowBetween}>
+              <Text style={styles.rowLabel}>현재 버전</Text>
+              <Text style={styles.rowValue}>v{APP_VERSION}</Text>
+            </View>
+            <View style={styles.rowDivider} />
+            <View style={styles.rowBetween}>
+              <Text style={styles.rowLabel}>만든 곳</Text>
+              <Text style={styles.rowValue}>LazyHumans</Text>
+            </View>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  // ══ 루틴 편집 ══
+  if (screen === 'editRoutine') {
+    return (
+      <SafeAreaView style={styles.container}>
+        {/* 드래그 중에는 스크롤을 잠근다 — 손가락이 두 곳에 걸리면 행이 튄다 */}
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          scrollEnabled={dragFrom < 0}
+          contentContainerStyle={{ paddingBottom: 24 + insets.bottom }}
+        >
+          <TouchableOpacity onPress={cancelEdit} style={styles.backBtn}>
+            <Text style={styles.backText}>← 저장하지 않고 나가기</Text>
+          </TouchableOpacity>
+          <Text style={styles.title}>{editingType ? `${routineDisplayName(editingType)} 수정` : '루틴 수정'}</Text>
+          <Text style={styles.subtitle}>최대 5개까지 추가할 수 있어요</Text>
+          {draftRoutine.destinations.length === 0 && <Text style={{ color: '#bbb', marginBottom: 16 }}>아직 목적지가 없어요</Text>}
+
+          {reorderMode && (
+            <Text style={styles.reorderHint}>꾹 눌러서 위아래로 옮겨보세요</Text>
+          )}
+
+          {draftRoutine.destinations.map((target, idx) => {
+            const dragging = dragFrom === idx;
+            // 집어 든 행이 지나간 자리의 행들은 한 칸씩 비켜 준다
+            let shift = 0;
+            if (dragFrom >= 0 && !dragging) {
+              if (dragFrom < dragTo && idx > dragFrom && idx <= dragTo) shift = -1;
+              else if (dragFrom > dragTo && idx >= dragTo && idx < dragFrom) shift = 1;
+            }
+            const body = (
+              <>
+                <Text style={styles.routineDestIdx}>{idx + 1}</Text>
+                <View style={[styles.lineBadge, { backgroundColor: lineColor(target.station.line) }]}>
+                  <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{target.station.line}</Text>
+                </View>
+                <Text style={styles.routineDestName}>{target.station.name}</Text>
+                {reorderMode ? <Text style={styles.dragHandle}>≡</Text> : <MiniTrack target={target} />}
+              </>
+            );
+
+            if (!reorderMode) {
+              return (
+                <TouchableOpacity
+                  key={idx}
+                  style={styles.routineDestRow}
+                  activeOpacity={0.6}
+                  onPress={() => openAlarmPicker('routine', idx)}
+                >
+                  {body}
+                </TouchableOpacity>
+              );
+            }
+
+            return (
+              <Animated.View
+                key={idx}
+                onLayout={e => { if (dragFrom < 0) dragMeta.rowH = e.nativeEvent.layout.height; }}
+                style={[
+                  styles.routineDestRow,
+                  dragging
+                    ? [styles.routineDestRowDragging, { transform: [{ translateY: dragY }] }]
+                    : { transform: [{ translateY: shift * dragMeta.rowH }] },
+                ]}
+                {...destPanners[idx].panHandlers}
+              >
+                {body}
+              </Animated.View>
+            );
+          })}
+
+          <View style={styles.destActionRow}>
+            {draftRoutine.destinations.length >= 2 && (
+              <TouchableOpacity
+                style={[
+                  styles.reorderBtn,
+                  (reorderMode || draftRoutine.destinations.length >= 5) && styles.reorderBtnStrong,
+                ]}
+                onPress={() => setReorderMode(v => !v)}
+              >
+                <Text
+                  style={[
+                    styles.reorderBtnText,
+                    (reorderMode || draftRoutine.destinations.length >= 5) && { color: '#fff' },
+                  ]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.8}
+                >
+                  {reorderMode ? '완료' : '순서 변경'}
+                </Text>
+              </TouchableOpacity>
+            )}
+            {/* 5개가 다 차도 버튼을 없애지 않는다 — 자리가 사라지면 손이 헷갈린다 */}
+            <TouchableOpacity
+              style={[styles.addDestBtn, draftRoutine.destinations.length >= 5 && styles.addDestBtnOff]}
+              disabled={draftRoutine.destinations.length >= 5}
+              onPress={() => setScreen('selectLine')}
+            >
+              <Text style={[styles.addDestBtnText, draftRoutine.destinations.length >= 5 && { color: '#aaa' }]}>
+                + 목적지 추가
+              </Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity style={[styles.button, { marginTop: 20 }]} onPress={commitEdit}>
+            <Text style={styles.buttonText}>저장 완료</Text>
+          </TouchableOpacity>
+        </ScrollView>
+
+        {renderAlarmPicker()}
+      </SafeAreaView>
+    );
+  }
+
+  // ══ 홈 ══
+  if (screen === 'home') {
+    return (
+      <SafeAreaView style={styles.container}>
+        {renderAlarmModal()}
+
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 + insets.bottom }}>
+          <View style={styles.headerRow}>
+            <Text style={styles.title}>여긴어디</Text>
+            <TouchableOpacity onPress={() => setScreen('settings')} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+              <Text style={styles.settingsIcon}>⚙️</Text>
+            </TouchableOpacity>
+          </View>
+
+          {renderRoutineCard('commute')}
+          {renderRoutineCard('return')}
+
+          <View style={styles.comboCard}>
+            <TouchableOpacity
+              style={[styles.comboBtn, { backgroundColor: activeRoutineType === 'single' ? '#2196F3' : isActive ? '#E0E0E0' : '#2196F3' }]}
+              onPress={() => {
+                if (activeRoutineType === 'single') { openBottomSheet(); return; }
+                if (!isActive) { setEditingType(null); setNewDest(null); setScreen('selectLine'); }
+              }}
+              disabled={isActive && activeRoutineType !== 'single'}
+            >
+              <Text style={[styles.comboBtnText, { color: (isActive && activeRoutineType !== 'single') ? '#aaa' : '#fff' }]}>
+                {activeRoutineType === 'single' ? '● 실행중 · 알람 보기' : '오늘은 어디?'}
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.comboDivider} />
+            <TouchableOpacity onPress={() => { if (isActive) openBottomSheet(); }} disabled={!isActive}>
+              <Text style={[styles.comboTextBtn, { color: isActive ? '#2196F3' : '#ccc' }]}>현재 알람 보기</Text>
+            </TouchableOpacity>
+
+            <View style={styles.comboDivider} />
+            <TouchableOpacity onPress={() => { if (isActive) askStopAll('sheet'); }} disabled={!isActive}>
+              <Text style={[styles.comboTextBtn, { color: isActive ? '#E24B4A' : '#ccc' }]}>알람 전체 취소</Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={styles.versionTextInline}>v{APP_VERSION}</Text>
+        </ScrollView>
+
+        {showBottomSheet && (
+          <>
+            <Animated.View style={[styles.sheetOverlay, { opacity: overlayAnim }]}>
+              <TouchableOpacity style={{ flex: 1 }} onPress={closeBottomSheet} />
+            </Animated.View>
+            <Animated.View style={[
+              styles.bottomSheet,
+              { paddingBottom: 28 + insets.bottom },
+              { transform: [{ translateY: Animated.add(sheetAnim, sheetDragY) }] },
+            ]}>
+              <View {...panResponder.panHandlers} style={styles.sheetHandleArea}>
+                <View style={styles.sheetHandle} />
+              </View>
+              <Text style={styles.sheetTitle}>추적 중인 목적지</Text>
+              {activeTargets.map((t, i) => {
+                const key = targetKey(t);
+                const arrived = arrivedMap[key];
+                const dist = distances[key];
+                return (
+                  <View key={i} style={[styles.destRow, i === activeTargets.length - 1 && { borderBottomWidth: 0 }]}>
+                    <View style={[styles.lineBadge, { backgroundColor: arrived ? '#ccc' : lineColor(t.station.line) }]}>
+                      <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{t.station.line}</Text>
+                    </View>
+                    <Text style={[styles.destName, arrived && { color: '#bbb' }]}>{t.station.name}</Text>
+                    {arrived
+                      ? <Text style={styles.arrivedText}>✓ 도착</Text>
+                      : dist !== undefined && <Text style={styles.distText}>{formatDistance(dist)}</Text>
+                    }
+                  </View>
+                );
+              })}
+              <View style={styles.sheetBtnGroup}>
+                <TouchableOpacity onPress={() => askStopAll('sheet')}>
+                  <Text style={styles.sheetCancelBtn}>알람 전체 취소</Text>
+                </TouchableOpacity>
+                <View style={styles.comboDivider} />
+                <TouchableOpacity onPress={closeBottomSheet}>
+                  <Text style={styles.sheetCloseBtn}>닫기 (알람 유지)</Text>
+                </TouchableOpacity>
+              </View>
+            </Animated.View>
+          </>
+        )}
+
+        <Modal visible={showStopConfirm} transparent animationType="fade" onRequestClose={cancelStopAll}>
+          <View style={styles.menuOverlay}>
+            <View style={styles.menuSheet}>
+              <Text style={styles.menuTitle}>모든 알람을 끌까요?</Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#eee' }]} onPress={cancelStopAll}>
+                  <Text style={{ color: '#888', fontWeight: '600' }}>취소</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#E24B4A' }]} onPress={() => { setStopConfirmFrom(null); stopAlarm(); }}>
+                  <Text style={{ color: '#fff', fontWeight: '600' }}>모두 끄기</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        <Modal visible={moreMenuType !== null} transparent animationType="fade" onRequestClose={() => setMoreMenuType(null)}>
+          <TouchableOpacity style={styles.menuOverlay} activeOpacity={1} onPress={() => setMoreMenuType(null)}>
+            <View style={styles.menuSheet}>
+              <Text style={styles.menuTitle}>{moreMenuType ? routineDisplayName(moreMenuType) : ''}</Text>
+              <TouchableOpacity style={styles.menuItem} onPress={() => { if (moreMenuType) beginEdit(moreMenuType); setMoreMenuType(null); }}>
+                <Text style={styles.menuItemText}>수정</Text>
+              </TouchableOpacity>
+              <View style={styles.menuDivider} />
+              <TouchableOpacity style={styles.menuItem} onPress={() => { if (moreMenuType) openRenameModal(moreMenuType); }}>
+                <Text style={styles.menuItemText}>이름 변경</Text>
+              </TouchableOpacity>
+              <View style={styles.menuDivider} />
+              <TouchableOpacity style={styles.menuItem} onPress={() => { setResetConfirmType(moreMenuType); setMoreMenuType(null); }}>
+                <Text style={[styles.menuItemText, { color: '#E24B4A' }]}>초기화</Text>
+              </TouchableOpacity>
+              <View style={styles.menuDivider} />
+              <TouchableOpacity style={styles.menuCancel} onPress={() => setMoreMenuType(null)}>
+                <Text style={styles.menuCancelText}>취소</Text>
+              </TouchableOpacity>
+            </View>
+          </TouchableOpacity>
+        </Modal>
+
+        <Modal visible={resetConfirmType !== null} transparent animationType="fade" onRequestClose={() => setResetConfirmType(null)}>
+          <View style={styles.menuOverlay}>
+            <View style={styles.menuSheet}>
+              <Text style={styles.menuTitle}>루틴을 초기화할까요?</Text>
+              <Text style={{ fontSize: 13, color: '#888', textAlign: 'center', marginBottom: 16 }}>저장된 목적지가 모두 삭제돼요.</Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#eee' }]} onPress={() => setResetConfirmType(null)}>
+                  <Text style={{ color: '#888', fontWeight: '600' }}>취소</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#E24B4A' }]} onPress={() => { if (resetConfirmType) resetRoutine(resetConfirmType); }}>
+                  <Text style={{ color: '#fff', fontWeight: '600' }}>초기화</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        <Modal visible={renameModalType !== null} transparent animationType="fade" onRequestClose={() => setRenameModalType(null)}>
+          <View style={styles.menuOverlay}>
+            <View style={styles.menuSheet}>
+              <Text style={styles.menuTitle}>루틴 이름 변경</Text>
+              <TextInput style={styles.renameInput} value={renameInput} onChangeText={setRenameInput} placeholder={renameModalType ? routineDefaultLabel(renameModalType) : ''} maxLength={12} />
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 16 }}>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#eee' }]} onPress={() => setRenameModalType(null)}>
+                  <Text style={{ color: '#888', fontWeight: '600' }}>취소</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.renameBtn, { backgroundColor: '#2196F3' }]} onPress={confirmRename}>
+                  <Text style={{ color: '#fff', fontWeight: '600' }}>저장</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      </SafeAreaView>
+    );
+  }
+
+  // ══ 노선 선택 ══
+  if (screen === 'selectLine') {
+    return (
+      <SafeAreaView style={styles.container}>
+        <TouchableOpacity onPress={() => { if (editingType) setScreen('editRoutine'); else setScreen('home'); }} style={styles.backBtn}>
+          <Text style={styles.backText}>← 돌아가기</Text>
+        </TouchableOpacity>
+        <Text style={styles.title}>여긴어디</Text>
+        <Text style={styles.subtitle}>이용할 노선을 선택해 주세요</Text>
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 32 + insets.bottom }}>
+          <View style={styles.lineGrid}>
+            <Text style={styles.sectionLabel}>지하철</Text>
+            {LINES.filter(l => l.type === 'subway').map(line => (
+              <TouchableOpacity key={line.name} style={[styles.lineButton, { borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
+                <Text style={[styles.lineButtonText, { color: lineColor(line.name) }]}>{line.name}</Text>
+              </TouchableOpacity>
+            ))}
+            <Text style={styles.sectionLabel}>버스</Text>
+            {LINES.filter(l => l.type === 'bus').map(line => (
+              <TouchableOpacity key={line.name} style={[styles.lineButton, { borderColor: lineColor(line.name), backgroundColor: lineColor(line.name) + '15' }]} onPress={() => selectLine(line.name)}>
+                <Text style={[styles.lineButtonText, { color: lineColor(line.name) }]}>{line.name}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  // ══ 역 선택 ══
+  if (screen === 'selectStation') {
+    return (
+      <SafeAreaView style={styles.container}>
+        <TouchableOpacity onPress={() => setScreen('selectLine')} style={styles.backBtn}>
+          <Text style={styles.backText}>← 노선 다시 선택</Text>
+        </TouchableOpacity>
+        <Text style={styles.title}>여긴어디</Text>
+        <Text style={styles.subtitle}>{selectedLine} — 목적지를 선택해 주세요</Text>
+        {!isBusLine(selectedLine) && (
+          <TouchableOpacity style={styles.sortToggle} onPress={() => setSortOrder(sortOrder === 'order' ? 'name' : 'order')}>
+            <Text style={styles.sortBtnText}>⇅ {sortOrder === 'order' ? '노선순' : '가나다순'}</Text>
+          </TouchableOpacity>
+        )}
+        <TextInput style={styles.searchBox} placeholder="이름 검색" value={search} onChangeText={setSearch} />
+        <FlatList
+          data={filteredStations}
+          keyExtractor={(_, index) => index.toString()}
+          style={styles.list}
+          contentContainerStyle={{ paddingBottom: 32 + insets.bottom }}
+          renderItem={({ item }) => (
+            <TouchableOpacity style={styles.stationRow} onPress={() => selectStation(item)}>
+              <View style={[styles.lineBadge, { backgroundColor: lineColor(item.line) }]}>
+                <Text style={[styles.lineBadgeText, { color: '#ffffff' }]}>{item.line}</Text>
+              </View>
+              <Text style={styles.stationName}>{item.name}</Text>
+            </TouchableOpacity>
+          )}
+        />
+      </SafeAreaView>
+    );
+  }
+
+  // ══ 오늘은 어디? ══
+  return (
+    <SafeAreaView style={styles.container}>
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 + insets.bottom }}>
+        <TouchableOpacity onPress={() => setScreen('home')} style={styles.backBtn}>
+          <Text style={styles.backText}>← 홈으로</Text>
+        </TouchableOpacity>
+        <Text style={styles.title}>오늘은 어디?</Text>
+        {newDest ? (
+          <>
+            <TouchableOpacity style={styles.destinationBox} activeOpacity={0.7} onPress={() => openAlarmPicker('single', 0)}>
+              <Text style={styles.destinationLabel}>목적지</Text>
+              <View style={styles.destinationRow}>
+                <View style={[styles.lineBadge, { backgroundColor: lineColor(newDest.station.line) }]}>
+                  <Text style={[styles.lineBadgeText, { color: '#fff' }]}>{newDest.station.line}</Text>
+                </View>
+                <Text style={styles.destinationName}>{newDest.station.name}</Text>
+              </View>
+              <View style={styles.destinationTrackRow}>
+                <MiniTrack target={newDest} />
+                <Text style={styles.destinationEdit}>알람 위치 변경 ›</Text>
+              </View>
+            </TouchableOpacity>
+
+            <View style={styles.alarmSoundRow}>
+              <Text style={styles.alarmSoundLabel}>알람음</Text>
+              <Text style={styles.alarmSoundName}>{alarmName}</Text>
+            </View>
+            <TouchableOpacity style={styles.button} onPress={() => startAlarm([newDest], 'single')}>
+              <Text style={styles.buttonText}>알람 시작</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.buttonBack} onPress={() => { setNewDest(null); setScreen('selectLine'); }}>
+              <Text style={styles.buttonBackText}>다른 목적지 선택</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <TouchableOpacity style={styles.button} onPress={() => setScreen('selectLine')}>
+            <Text style={styles.buttonText}>목적지 선택하기</Text>
+          </TouchableOpacity>
+        )}
+      </ScrollView>
+
+      {renderAlarmPicker()}
+    </SafeAreaView>
+  );
+}
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  // ── 로딩화면 ──
+  loadingContainer: { flex: 1, backgroundColor: '#ffffff', alignItems: 'center', justifyContent: 'center', paddingBottom: 120 },
+  loadingBrand: { fontFamily: 'Inter-Light', fontSize: 12, color: '#9e9e9e', letterSpacing: 1.5, position: 'absolute', top: 160 },
+  loadingCenter: { alignItems: 'center', gap: 16 },
+  loadingIcon: { width: 120, height: 120 },
+  loadingTitle: { fontFamily: 'Pretendard-Bold', fontSize: 56, color: '#222222', letterSpacing: -0.5 },
+  loadingSubtitle: { fontFamily: 'Pretendard-Regular', fontSize: 16, color: '#9e9e9e', textAlign: 'center', lineHeight: 26, marginTop: 4 },
+
+  // ── 알람 화면 (역간판 컨셉) ──
+  alarmScreen: { flex: 1, backgroundColor: '#ffffff', paddingHorizontal: 24, justifyContent: 'space-between' },
+  alarmBody: { flex: 1, alignItems: 'stretch', justifyContent: 'center' },
+  alarmHeadline: { fontSize: 34, fontWeight: '800', color: '#111111', textAlign: 'center', marginBottom: 28, lineHeight: 42 },
+  alarmTestSub: { fontSize: 15, color: '#9e9e9e', textAlign: 'center', marginTop: 22 },
+
+  boardWrap: { width: '100%' },
+  board: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: '#ffffff',
+    borderWidth: 4, borderRadius: 999, paddingVertical: 16, paddingHorizontal: 16,
+  },
+  boardBadge: { width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
+  boardBadgeText: { color: '#ffffff', fontSize: 26, fontWeight: '800' },
+  boardNameBox: { flex: 1, alignItems: 'center', paddingHorizontal: 10 },
+  boardName: { fontSize: 46, fontWeight: '800', color: '#111111', letterSpacing: -1, textAlign: 'center' },
+  boardSub: { fontSize: 16, fontWeight: '700', textAlign: 'center', marginTop: 16 },
+  boardNeighborRow: { flexDirection: 'row', marginTop: 16, paddingHorizontal: 10 },
+  boardNeighborSide: { flex: 1 },
+  boardNeighbor: { fontSize: 16, color: '#9e9e9e', fontWeight: '600' },
+  boardTerminal: { fontSize: 16, color: '#c9c9c9', fontWeight: '600' },
+  boardTextRight: { textAlign: 'right' },
+
+  alarmPrimaryBtn: { width: '100%', backgroundColor: '#2196F3', borderRadius: 16, paddingVertical: 18, alignItems: 'center' },
+  alarmPrimaryText: { fontSize: 19, fontWeight: '700', color: '#ffffff', textAlign: 'center' },
+  alarmPrimarySub: { fontSize: 13, color: 'rgba(255,255,255,0.85)', textAlign: 'center', marginTop: 4 },
+  alarmSecondaryBtn: { width: '100%', borderWidth: 2, borderColor: '#2196F3', borderRadius: 16, paddingVertical: 16, alignItems: 'center', marginTop: 10 },
+  alarmSecondaryText: { fontSize: 18, fontWeight: '700', color: '#2196F3', textAlign: 'center' },
+  alarmSecondarySub: { fontSize: 13, color: '#9e9e9e', textAlign: 'center', marginTop: 4 },
+  alarmStopAllBtn: { width: '100%', paddingVertical: 16, alignItems: 'center', marginTop: 4 },
+  alarmStopAllText: { fontSize: 19, fontWeight: '700', color: '#E24B4A', textAlign: 'center' },
+
+  container: { flex: 1, backgroundColor: '#F2F4F7', paddingHorizontal: 20, paddingTop: 8 },
+  headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16, marginTop: 8 },
+  title: { fontSize: 32, fontWeight: '600', color: '#222', flexShrink: 1, marginBottom: 6, paddingBottom: 4 },
+  settingsIcon: { fontSize: 24 },
+  subtitle: { fontSize: 14, color: '#888', marginBottom: 16 },
+
+  // ── 설정 섹션 ──
+  sectionHeader: { fontSize: 12, fontWeight: '600', color: '#999', marginTop: 20, marginBottom: 8, paddingHorizontal: 4 },
+  sectionFooter: { fontSize: 11, color: '#aaa', marginTop: 8, paddingHorizontal: 4, lineHeight: 16 },
+  card: { backgroundColor: '#fff', borderRadius: 16, overflow: 'hidden' },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 15, paddingHorizontal: 16, gap: 12 },
+  rowLabel: { fontSize: 14, color: '#666' },
+  rowValue: { fontSize: 14, color: '#222', fontWeight: '500', flexShrink: 1, textAlign: 'right' },
+  rowBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 15, paddingHorizontal: 16 },
+  rowBtnText: { fontSize: 14, color: '#2196F3', fontWeight: '500' },
+
+  // ── 알람음 선택 ── (시스템 폰트 확대 대비: 고정 높이 없이 flex로)
+  soundRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, paddingHorizontal: 16, gap: 12 },
+  soundCheck: { width: 24, height: 24, borderRadius: 12, borderWidth: 2, borderColor: '#DDD', alignItems: 'center', justifyContent: 'center' },
+  soundCheckOn: { borderColor: '#2196F3', backgroundColor: '#2196F3' },
+  soundCheckMark: { color: '#fff', fontSize: 14, fontWeight: '700', lineHeight: 18 },
+  soundTextBox: { flex: 1, flexShrink: 1 },
+  soundLabel: { fontSize: 16, color: '#222', fontWeight: '500' },
+  soundDesc: { fontSize: 12, color: '#999', marginTop: 2 },
+  soundPlayBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: '#F2F4F7' },
+  soundPlayText: { fontSize: 14, color: '#2196F3' },
+  rowChevron: { fontSize: 18, color: '#ccc' },
+  rowDivider: { height: 0.5, backgroundColor: '#eee', marginLeft: 16 },
+
+  routineCard: { width: '100%', backgroundColor: '#fff', borderRadius: 20, padding: 18, marginBottom: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.06, shadowRadius: 4, elevation: 2 },
+  routineCardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 },
+  routineLabelRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, flexWrap: 'wrap' },
+  routineLabel: { fontSize: 15, fontWeight: '600', color: '#222', flexShrink: 1 },
+  activeTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 8 },
+  activeTagText: { fontSize: 10, fontWeight: '700' },
+  moreBtnText: { fontSize: 28, lineHeight: 30, color: '#777', paddingHorizontal: 6 },
+  routineDestText: { fontSize: 15, fontWeight: '500', color: '#333', marginBottom: 2 },
+  transferText: { fontSize: 12, color: '#aaa', marginBottom: 4 },
+  routineEmpty: { fontSize: 13, color: '#bbb' },
+  routineRunBtn: { borderRadius: 12, paddingVertical: 13, paddingHorizontal: 10, alignItems: 'center', marginTop: 12 },
+  routineRunBtnText: { fontSize: 14, fontWeight: '600', color: '#ffffff', textAlign: 'center' },
+
+  routineDestRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: '#eee', gap: 8 },
+  routineDestIdx: { fontSize: 13, color: '#aaa', minWidth: 16 },
+  routineDestName: { flex: 1, fontSize: 15, color: '#333' },
+
+  // ── 축소판 노선줄 ──
+  miniTrack: { flexDirection: 'row', alignItems: 'center', position: 'relative', width: 54, height: 14, justifyContent: 'space-between' },
+  miniLine: { position: 'absolute', left: 4, right: 4, height: 2, borderRadius: 1, opacity: 0.5 },
+  miniDot: { width: 10, height: 10, borderRadius: 5, borderWidth: 2 },
+  miniLabel: { fontSize: 11, fontWeight: '600' },
+
+  // 목적지 추가 : 순서 변경 = 4 : 1
+  destActionRow: { flexDirection: 'row', alignItems: 'stretch', gap: 8, marginTop: 8 },
+  addDestBtn: { flex: 4, borderWidth: 1.5, borderColor: '#2196F3', borderRadius: 12, borderStyle: 'dashed', padding: 14, alignItems: 'center', justifyContent: 'center' },
+  addDestBtnText: { fontSize: 14, color: '#2196F3', fontWeight: '600' },
+  // 5개가 다 찼을 때 — 홈 화면의 '다른 알람 실행중' 버튼과 같은 톤
+  addDestBtnOff: { borderColor: '#E0E0E0', backgroundColor: '#E0E0E0', borderStyle: 'solid' },
+  // 순서 변경 : 목적지 추가와 구분되게 무채색. 켜져 있거나 5개가 다 차면 진하게
+  reorderBtn: { flex: 1, borderRadius: 12, backgroundColor: '#F2F2F2', paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' },
+  reorderBtnStrong: { backgroundColor: '#555' },
+  reorderBtnText: { fontSize: 12, color: '#888', fontWeight: '700' },
+  reorderHint: { fontSize: 12.5, color: '#aaa', marginBottom: 8 },
+  dragHandle: { fontSize: 20, color: '#bbb', paddingHorizontal: 4 },
+  // 집어 든 행만 떠오른다 — 나머지는 평소 목록 그대로 둔다
+  routineDestRowDragging: {
+    backgroundColor: '#fff', borderRadius: 12, borderBottomWidth: 0, zIndex: 10, elevation: 6,
+    shadowColor: '#000', shadowOpacity: 0.16, shadowRadius: 10, shadowOffset: { width: 0, height: 4 },
+  },
+
+  comboCard: { width: '100%', backgroundColor: '#fff', borderRadius: 20, marginBottom: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.06, shadowRadius: 4, elevation: 2, padding: 12, gap: 4 },
+  comboBtn: { borderRadius: 12, paddingVertical: 13, paddingHorizontal: 10, alignItems: 'center' },
+  comboBtnText: { fontSize: 14, fontWeight: '600', textAlign: 'center' },
+  comboTextBtn: { paddingVertical: 11, paddingHorizontal: 8, textAlign: 'center', fontSize: 12, fontWeight: '500' },
+  comboDivider: { height: 0.5, backgroundColor: '#F2F4F7' },
+
+  sheetOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.4)' },
+  bottomSheet: { position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: '#fff', borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingHorizontal: 20, paddingTop: 4 },
+  sheetHandleArea: { alignItems: 'center', paddingVertical: 14, marginHorizontal: -20 },
+  sheetHandle: { width: 40, height: 5, backgroundColor: '#DDD', borderRadius: 3 },
+  sheetTitle: { fontSize: 16, fontWeight: '500', color: '#222', marginBottom: 16, marginTop: 4 },
+
+  // ── 알람역 선택 시트 ──
+  pickerHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' },
+  pickerStation: { fontSize: 15, color: '#222', fontWeight: '500' },
+  pickerGuide: { fontSize: 13, color: '#888', marginBottom: 20 },
+  trackWrap: { position: 'relative', marginBottom: 16 },
+  trackLine: { position: 'absolute', top: 15, height: 6, borderRadius: 3 },
+  trackLeft: { left: '16.6%', right: '50%' },
+  trackRight: { left: '50%', right: '16.6%' },
+  trackRow: { flexDirection: 'row', justifyContent: 'space-between' },
+  nodeSlot: { flex: 1, alignItems: 'center', gap: 8 },
+  nodeCircle: { width: 32, height: 32, borderRadius: 16, borderWidth: 4, alignItems: 'center', justifyContent: 'center' },
+  nodeCheck: { color: '#fff', fontSize: 15, fontWeight: '800' },
+  nodeName: { fontSize: 12, color: '#888', textAlign: 'center' },
+  nodeSub: { fontSize: 10, color: '#bbb', marginTop: -4 },
+  nodeTerminal: { fontSize: 11, color: '#bbb', textAlign: 'center' },
+  pickerTip: { fontSize: 12, color: '#aaa', lineHeight: 18, marginBottom: 4 },
+  radiusRow: { flexDirection: 'row', gap: 8, marginBottom: 16 },
+  radiusBtn: { flex: 1, paddingVertical: 14, borderRadius: 12, borderWidth: 1.5, borderColor: '#E0E0E0', alignItems: 'center', backgroundColor: '#fff' },
+  radiusText: { fontSize: 15, fontWeight: '700', color: '#555' },
+  radiusHint: { fontSize: 10, color: '#aaa', marginTop: 2 },
+  pickerConfirm: { paddingVertical: 14, textAlign: 'center', fontSize: 14, fontWeight: '600', color: '#2196F3' },
+  pickerDelete: { paddingVertical: 14, textAlign: 'center', fontSize: 13, fontWeight: '500', color: '#E24B4A' },
+
+  destRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, borderBottomWidth: 0.5, borderBottomColor: '#f0f0f0' },
+  destName: { fontSize: 14, flex: 1, color: '#333' },
+  arrivedText: { fontSize: 13, color: '#bbb' },
+  distText: { fontSize: 13, fontWeight: '500', color: '#2196F3' },
+  sheetBtnGroup: { marginTop: 20, backgroundColor: '#F2F4F7', borderRadius: 16, overflow: 'hidden' },
+  sheetCancelBtn: { paddingVertical: 14, textAlign: 'center', fontSize: 13, fontWeight: '500', color: '#E24B4A' },
+  sheetCloseBtn: { paddingVertical: 14, textAlign: 'center', fontSize: 13, fontWeight: '500', color: '#aaa' },
+
+  menuOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'center', alignItems: 'center' },
+  menuSheet: { backgroundColor: '#fff', borderRadius: 20, padding: 20, width: '80%' },
+  menuTitle: { fontSize: 15, fontWeight: '700', color: '#333', textAlign: 'center', marginBottom: 16 },
+  // 알람 확인창 — 소리가 멎은 뒤 무엇을 할지 고르는 창
+  decisionSub: { fontSize: 13, color: '#888', textAlign: 'center', marginTop: -8, marginBottom: 14, lineHeight: 19 },
+  decisionBtn: { paddingVertical: 15, borderRadius: 12, alignItems: 'center', marginTop: 8 },
+  decisionBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  menuItem: { paddingVertical: 14, alignItems: 'center' },
+  menuItemText: { fontSize: 16, color: '#333' },
+  menuDivider: { height: 0.5, backgroundColor: '#eee' },
+  menuCancel: { paddingVertical: 14, alignItems: 'center', marginTop: 4 },
+  menuCancelText: { fontSize: 15, color: '#888', fontWeight: '600' },
+  renameInput: { borderWidth: 1, borderColor: '#ddd', borderRadius: 10, padding: 12, fontSize: 15, marginTop: 4 },
+  renameBtn: { flex: 1, paddingVertical: 12, paddingHorizontal: 8, borderRadius: 10, alignItems: 'center' },
+
+  lineGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', marginTop: 8, rowGap: 12 },
+  lineButton: { width: '48%', paddingVertical: 20, paddingHorizontal: 8, borderRadius: 16, alignItems: 'center', borderWidth: 2.5 },
+  lineButtonText: { fontSize: 18, fontWeight: '800', textAlign: 'center' },
+  sectionLabel: { width: '100%', fontSize: 13, fontWeight: '600', color: '#888', marginTop: 8, marginBottom: 4 },
+  backBtn: { marginBottom: 12, marginTop: 8, alignSelf: 'flex-start' },
+  backText: { fontSize: 13, color: '#888' },
+  searchBox: { backgroundColor: '#fff', borderRadius: 12, padding: 14, fontSize: 15, marginBottom: 12 },
+  list: { flex: 1 },
+  stationRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, borderBottomWidth: 0.5, borderBottomColor: '#eee', gap: 10 },
+  lineBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
+  lineBadgeText: { fontSize: 11, fontWeight: '600' },
+  stationName: { fontSize: 15, color: '#333', flexShrink: 1 },
+  sortToggle: { alignSelf: 'flex-end', marginBottom: 8, padding: 6, borderRadius: 8, borderWidth: 0.5, borderColor: '#ccc' },
+  sortBtnText: { fontSize: 12, color: '#888' },
+
+  destinationBox: { width: '100%', backgroundColor: '#fff', borderRadius: 16, padding: 20, marginBottom: 12, marginTop: 12 },
+  destinationLabel: { fontSize: 11, color: '#aaa', marginBottom: 6 },
+  destinationRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' },
+  destinationName: { fontSize: 18, fontWeight: '500', color: '#333', flexShrink: 1 },
+  destinationTrackRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  destinationEdit: { fontSize: 12, color: '#2196F3' },
+
+  alarmSoundRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12, paddingHorizontal: 4, flexWrap: 'wrap' },
+  alarmSoundLabel: { fontSize: 12, color: '#aaa' },
+  alarmSoundName: { fontSize: 12, color: '#2196F3', flexShrink: 1 },
+
+  button: { width: '100%', backgroundColor: '#2196F3', borderRadius: 12, paddingVertical: 16, paddingHorizontal: 10, alignItems: 'center', marginBottom: 10 },
+  buttonBack: { width: '100%', padding: 12, alignItems: 'center' },
+  buttonBackText: { fontSize: 14, color: '#888' },
+  buttonText: { fontSize: 16, fontWeight: '500', color: '#ffffff', textAlign: 'center' },
+  versionTextInline: { fontSize: 11, color: '#ccc', textAlign: 'right', marginTop: 8 },
+});

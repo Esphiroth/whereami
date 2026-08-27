@@ -1,0 +1,85 @@
+{
+  "expo": {
+    "name": "여긴어디",
+    "slug": "WhereAmI",
+    "version": "0.11.0",
+    "orientation": "portrait",
+    "icon": "./assets/whereami-transparent.png",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/whereami-notification.png",
+          "color": "#2196F3",
+          "sounds": [
+            "./assets/beep_soft.wav",
+            "./assets/beep_soft_mid.wav",
+            "./assets/beep_soft_high.wav",
+            "./assets/beep_classic.wav",
+            "./assets/beep_urgent.wav"
+          ]
+        }
+      ]
+    ],
+    "ios": {
+      "bundleIdentifier": "com.sephiroth9.WhereAmI",
+      "buildNumber": "2",
+      "supportsTablet": false,
+      "entitlements": {
+        "com.apple.developer.usernotifications.time-sensitive": true
+      },
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "목적지까지의 거리를 계산하기 위해 위치 정보가 필요해요.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "백그라운드에서도 목적지 도착을 감지하기 위해 위치 정보가 필요해요.",
+        "NSLocationAlwaysUsageDescription": "백그라운드에서도 목적지 도착을 감지하기 위해 위치 정보가 필요해요.",
+        "UIBackgroundModes": [
+          "location",
+          "fetch",
+          "audio"
+        ],
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/whereami-foreground-60.png",
+        "monochromeImage": "./assets/whereami-monochrome-60.png",
+        "backgroundColor": "#ffffff"
+      },
+      "versionCode": 11,
+      "edgeToEdgeEnabled": true,
+      "softwareKeyboardLayoutMode": "pan",
+      "predictiveBackGestureEnabled": false,
+      "package": "com.sephiroth9.WhereAmI",
+      "permissions": [
+        "ACCESS_FOREGROUND_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "VIBRATE",
+        "WAKE_LOCK",
+        "RECEIVED_BOOT_COMPLETED"
+      ],
+      "foregroundService": {
+        "notificationTitle": "여긴어디 알람 대기중!",
+        "notificationBody": "도착하면 깨워드릴게요 😊",
+        "notificationColor": "#2196F3"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "267aea34-4552-47f2-93a9-098d816aeec7"
+      }
+    }
+  }
+}
